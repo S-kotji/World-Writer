@@ -2454,9 +2454,8 @@ impl App {
                 self.status = "Вход финала · сюда можно подвести связь".into();
             }
             Message::BoardNoteEdit(id) => {
-                if self.persist_board_quick() && self.graph_cards.iter().any(|c|c.id==id && c.card_type=="note") {
-                    self.select_story_card(id,false);
-                    self.open_card_edit();
+                if self.graph_cards.iter().any(|c|c.id==id && c.card_type=="note") {
+                    clip_task=self.run_board_inline_action(id,BoardInlineAction::OpenSceneText);
                 }
             }
             Message::BoardCardAction { id,action } => {
@@ -9522,20 +9521,26 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
         let z = self.zoom;
         self.viewport.set(Some(bounds.size()));
         let mut frame = clipped_frame(renderer, bounds);
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), pal_bg());
-        // Камера сдвигает сетку, узлы и связи единым полотном; фон остаётся неподвижным.
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), board_cards::board_tone(0xEFF2F6,0x191E27));
+        // Board-only dots leave visual space for connections. Pan with the nodes,
+        // keeping a minimum screen-space spacing at small overview zoom.
         frame.translate(iced::Vector::new(self.offset.0, self.offset.1));
-
-        // Лёгкая сетка помогает ориентироваться на бесконечном полотне; шаг не зависит от числа карточек.
-        let grid_step = 32.0 * z.max(0.55);
-        let grid_color = if is_dark() { Color::from_rgb8(0x31, 0x36, 0x3E) } else { Color::from_rgb8(0xE5, 0xE8, 0xEC) };
-        // Стартовая точка по модулю не даёт сетке исчезать при большом панорамировании.
-        // Полотно сдвинуто на offset, поэтому видимая область в его координатах: [-offset, -offset + размер].
+        let grid_step = (28.0 * z).max(19.0);
+        let grid_color = board_cards::board_tone(0xD5DCE7,0x303949);
         let (view_x, view_y) = (-self.offset.0, -self.offset.1);
-        let mut gx = graph_grid_origin(self.offset.0, grid_step);
-        while gx < view_x + bounds.width { frame.fill_rectangle(Point::new(gx, view_y), Size::new(1.0, bounds.height), grid_color); gx += grid_step; }
-        let mut gy = graph_grid_origin(self.offset.1, grid_step);
-        while gy < view_y + bounds.height { frame.fill_rectangle(Point::new(view_x, gy), Size::new(bounds.width, 1.0), grid_color); gy += grid_step; }
+        let (start_x, start_y) = (graph_grid_origin(self.offset.0, grid_step),graph_grid_origin(self.offset.1, grid_step));
+        let dots=canvas::Path::new(|path| {
+            let mut gy=start_y;
+            while gy < view_y + bounds.height {
+                let mut gx=start_x;
+                while gx < view_x + bounds.width {
+                    path.rectangle(Point::new(gx.round(),gy.round()),Size::new(1.0,1.0));
+                    gx+=grid_step;
+                }
+                gy+=grid_step;
+            }
+        });
+        frame.fill(&dots,grid_color);
 
         // Индекс карточек строится один раз за кадр: связи не выполняют повторный линейный поиск.
         let by_id: HashMap<i64, &BoardCard> = self.cards.iter().map(|card| (card.id, card)).collect();
@@ -9550,9 +9555,9 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0 * z);
                 let chosen = self.selected_edge == Some(edge.id);
                 let touches = chosen || self.multi.contains(&a.id) || self.multi.contains(&b.id);
-                let base_color = if edge.connection_type == "choice" { if is_dark() { hex(0xCEA3EE) } else { hex(0x714395) } } else { pal_muted() };
-                let edge_color = if touches { pal_accent() } else { base_color };
-                let width = if chosen { 3.2 * z } else if touches { 2.4 * z } else { 1.6 * z };
+                let base_color = board_cards::board_tone(0x758199,0x91A0B7);
+                let edge_color = if touches { board_cards::board_accent() } else { base_color };
+                let width = if chosen { (3.0*z).max(1.8) } else if touches { (2.3*z).max(1.5) } else { (1.55*z).max(1.15) };
                 draw_board_edge(&mut frame,from,c1,c2,to,edge_color,width);
                 frame.fill(&arrow_head_before_port(c2,to,z),edge_color);
                 // Подпись связи: своя или по типу (Да / Нет / Вариант), на плашке посреди кривой.
@@ -9593,7 +9598,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                             Point::new(card.x as f32*z,card.y as f32*z),Size::new(size.width*z,size.height*z));
                         pill_bounds.intersects(&card_bounds)
                     }) { continue; }
-                    let surface = if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x39) } else { Color::WHITE };
+                    let surface = board_cards::board_tone(0xFFFFFF,0x232933);
                     frame.fill(&rounded_rect(pill, Size::new(pill_w, 18.0 * z), 9.0 * z), surface);
                     frame.stroke(
                         &rounded_rect(pill, Size::new(pill_w, 18.0 * z), 9.0 * z),
@@ -9602,7 +9607,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     frame.fill_text(canvas::Text {
                         content: label,
                         position: Point::new(pill.x + 7.0 * z, pill.y + 3.0 * z),
-                        color: pal_text(),
+                        color: board_cards::board_ink(),
                         size: iced::Pixels(11.0 * z),
                         font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
                         ..canvas::Text::default()
@@ -9634,8 +9639,8 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 else {(40.*z).min((to.x-from.x).hypot(to.y-from.y)*0.34)};
             let (c1,c2) = edge_curve_for_anchors(from, to, sa, ta, reach);
             let rejected = hit.as_ref().is_some_and(|h|h.error.is_some());
-            let stroke = if rejected {rejected_color} else if snap.is_some() {target_color} else {pal_text()};
-            let halo = if is_dark() { hex(0x202328) } else { hex(0xFAFAF8) };
+            let stroke = if rejected {rejected_color} else if snap.is_some() {target_color} else {board_cards::board_ink()};
+            let halo = board_cards::board_tone(0xF9FBFF,0x1C212A);
             draw_board_edge(&mut frame,from,c1,c2,to,halo,4.6);
             draw_board_edge(&mut frame,from,c1,c2,to,stroke,2.4);
             if rejected {
@@ -9663,8 +9668,8 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             let (outline, outline_w) = if is_target {
                     if snap.is_some() { (target_color,2.8) } else { (rejected_color,1.8) }
                 }
-                else if selected || self.port_from == Some(card.id) { (pal_accent(), (2.2*z).max(1.4)) }
-                else { (pal_border(), 1.0*z) };
+                else if selected || self.port_from == Some(card.id) { (board_cards::board_accent(), (2.2*z).max(1.4)) }
+                else { (board_cards::board_line(), (1.0*z).max(0.9)) };
             let surface = board_cards::draw_card(&mut frame,card,z,outline,outline_w,
                 outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id),
                 pointer,if self.port_from==Some(card.id) {self.choice_label} else {None});
@@ -9687,13 +9692,17 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     // Preserve the saved edge and hit. The legacy center point is
                     // a tick where a second circle would compete with a real row.
                     let q=Point::new(p.x*z,p.y*z);
-                    frame.fill_rectangle(Point::new(q.x-1.,q.y-3.),Size::new(2.,6.),pal_muted());
+                    frame.fill_rectangle(Point::new(q.x-1.,q.y-3.),Size::new(2.,6.),board_cards::board_soft_ink());
                     continue;
+                }
+                if card.card_type=="choice" && used && outline==board_cards::board_line() {
+                    board_cards::draw_choice_anchor_guide(&mut frame,card,side,z,
+                        outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id);
                 }
                 let radius = if captured { 7.5 } else if source || (hovered && editing) { 6. } else if primary { 4.9 }
                     else { (3.8*z).clamp(2.6,5.1) };
                 let point = Point::new(p.x*z,p.y*z);
-                let line = if captured { target_color } else if source { pal_text() } else { pal_muted() };
+                let line = if captured { target_color } else if source { board_cards::board_ink() } else { board_cards::board_soft_ink() };
                 if captured {
                     frame.stroke(&canvas::Path::circle(point,11.),canvas::Stroke::default().with_color(line).with_width(1.6));
                 }
@@ -9731,7 +9740,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             frame.fill_rectangle(Point::new(x0, y0), size, Color::from_rgba(0.31, 0.45, 0.6, 0.14));
             frame.stroke(
                 &canvas::Path::rectangle(Point::new(x0, y0), size),
-                canvas::Stroke::default().with_color(pal_accent()).with_width(1.0),
+                canvas::Stroke::default().with_color(board_cards::board_accent()).with_width(1.0),
             );
         }
 

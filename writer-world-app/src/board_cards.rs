@@ -212,26 +212,34 @@ struct CardPaint {
     origin: Point,
     size: Size, // shared model geometry, not an independent visual size
     zoom: f32,
-    paper: Color,
-    neutral: Color,
+    surface: Color,
+    quiet: Color,
+    row: Color,
+    hover: Color,
     line: Color,
     ink: Color,
     muted: Color,
-    head: Color,
-    head_ink: Color,
+}
+
+pub(super) fn board_ink() -> Color { board_tone(0x171C26, 0xEEF1F7) }
+pub(super) fn board_soft_ink() -> Color { board_tone(0x536074, 0xA8B3C4) }
+pub(super) fn board_line() -> Color { board_tone(0xC5CCD8, 0x424B5B) }
+pub(super) fn board_accent() -> Color { board_tone(0x285AC6, 0x90AEFD) }
+pub(super) fn board_tone(light: u32, dark: u32) -> Color {
+    hex(if is_dark() { dark } else { light })
 }
 
 impl CardPaint {
     fn new(card: &BoardCard, z: f32) -> Self {
-        let dark = is_dark();
         Self {
             origin: Point::new(card.x as f32 * z, card.y as f32 * z), size: card_size(card), zoom: z,
-            paper: if dark { hex(0x2C3138) } else { hex(0xFFFEFB) },
-            neutral: if dark { hex(0x353B44) } else { hex(0xECEEEA) },
-            line: if dark { hex(0x56606A) } else { hex(0xCFD2CC) },
-            ink: pal_text(), muted: pal_muted(),
-            head: if dark { hex(0x414951) } else { hex(0x343936) },
-            head_ink: hex(0xF5F5EF),
+            surface: board_tone(0xFFFFFF, 0x232933),
+            quiet: board_tone(0xE9EDF3, 0x202630),
+            row: board_tone(0xEDF1F6, 0x303846),
+            hover: board_tone(0xDEE7F5, 0x39475C),
+            line: board_line(),
+            ink: board_ink(),
+            muted: board_soft_ink(),
         }
     }
 
@@ -277,25 +285,35 @@ impl CardPaint {
         rows.len().saturating_sub(1) as f32*(font+1.)
     }
 
-    fn shape(&self, kind: CardKind, dy: f32) -> canvas::Path {
+    fn shape(&self, kind: CardKind) -> canvas::Path {
         let (w,h) = (self.size.width,self.size.height);
-        match kind {
-            CardKind::Note => {
-                let fold = 14.;
-                canvas::Path::new(|b| {
-                    b.move_to(self.point(0.,dy));
-                    b.line_to(self.point(w-fold,dy));
-                    b.line_to(self.point(w,dy+fold));
-                    b.line_to(self.point(w,dy+h));
-                    b.line_to(self.point(0.,dy+h));
+        let radius = match kind {
+            CardKind::Scene => 11.,
+            CardKind::Choice => 8.,
+            CardKind::Note => 3.,
+            CardKind::Speech | CardKind::Logic => 8.,
+            CardKind::Ending => {
+                // A flat entry edge and a quiet rounded close, without a second frame.
+                let l=10.; let r=(h*0.43).min(w*0.30).min(70.);
+                return canvas::Path::new(|b| {
+                    b.move_to(self.point(l,0.));
+                    b.line_to(self.point(w-r,0.));
+                    b.quadratic_curve_to(self.point(w,0.),self.point(w,r));
+                    b.line_to(self.point(w,h-r));
+                    b.quadratic_curve_to(self.point(w,h),self.point(w-r,h));
+                    b.line_to(self.point(l,h));
+                    b.quadratic_curve_to(self.point(0.,h),self.point(0.,h-l));
+                    b.line_to(self.point(0.,l));
+                    b.quadratic_curve_to(self.point(0.,0.),self.point(l,0.));
                     b.close();
-                })
+                });
             }
-            CardKind::Scene => rounded_rect(self.point(0.,dy),self.scale(w,h),7.*self.zoom),
-            CardKind::Ending => rounded_rect(self.point(0.,dy),self.scale(w,h),16.*self.zoom),
-            CardKind::Choice => rounded_rect(self.point(0.,dy),self.scale(w,h),5.*self.zoom),
-            _ => rounded_rect(self.point(0.,dy),self.scale(w,h),5.*self.zoom),
-        }
+        };
+        rounded_rect(self.origin,self.scale(w,h),radius*self.zoom)
+    }
+
+    fn circle(&self, frame: &mut Frame, x: f32, y: f32, r: f32, color: Color) {
+        frame.fill(&canvas::Path::circle(self.point(x,y),r*self.zoom),color);
     }
 
     fn stripe(&self, frame: &mut Frame, points: &[(f32,f32)], color: Color) {
@@ -327,12 +345,6 @@ pub(super) fn draw_card(
     let k=kind(card);
     let (w,h)=(p.size.width,p.size.height);
     let detailed=z>=0.58;
-    let dark=is_dark();
-    let film=if dark {hex(0x161C23)} else {hex(0x272D2A)};
-    let warm=if dark {hex(0x333632)} else {hex(0xF5F1DF)};
-    let studio=if dark {hex(0x293337)} else {hex(0xEDF1EC)};
-    let field_bed=if dark {hex(0x353F46)} else {hex(0xE2E9E1)};
-    let bright=if dark {hex(0xF5F4ED)} else {hex(0xFDFBF0)};
     let values=card_field_values(&card.extra_json);
     let field=|k|values.get(k).and_then(Value::as_str).unwrap_or("").trim();
     let content=card.content.trim();
@@ -340,129 +352,145 @@ pub(super) fn draw_card(
         "character"=>"ПЕРСОНАЖ", "location"=>"ЛОКАЦИЯ", "event"=>"СОБЫТИЕ", "item"=>"ПРЕДМЕТ",
         "organization"=>"ОРГАНИЗАЦИЯ", "craft"=>"КРАФТ", _=>"ЗАМЕТКА",
     },|typ|typ.badge);
-    let surface=match k {CardKind::Scene=>film,CardKind::Choice=>studio,CardKind::Ending=>warm,CardKind::Note=>warm,_=>p.paper};
-    let body=p.shape(k,0.);
-    frame.fill(&p.shape(k,3.),Color::from_rgba(0.,0.,0.,0.15));
-    frame.fill(&body,surface);
+    let surface=if k==CardKind::Note {p.quiet} else {p.surface};
+    let body=p.shape(k);
+    let emphasized=outline!=p.line;
+    if k!=CardKind::Choice || emphasized { frame.fill(&body,surface); }
     let hover=hover.filter(|at|node_contains(card,*at) || (at.x-card.x as f32-w).abs()*z<=11.);
     let hovered=|r:Rectangle| hover.is_some_and(|at|r.contains(at));
-    let local_action=|frame:&mut Frame,label:&str,button_ink:Color,base:Color,over:Color| {
+    let local_action=|frame:&mut Frame,label:&str| {
         if !detailed {return;}
         let zone=action_rect(card);
         let x=zone.x-card.x as f32;
         let y=zone.y-card.y as f32;
-        p.round(frame,x,y,zone.width,zone.height,4.,if hovered(zone) {over} else {base});
-        p.text(frame,label,x+9.,y+4.,zone.width-28.,12.,9.,button_ink,true);
-        let cx=x+zone.width-15.; let cy=y+12.;
-        p.stripe(frame,&[(cx-2.,cy-3.),(cx+2.,cy),(cx-2.,cy+3.)],button_ink);
+        let hot=hovered(zone);
+        // Keep the entire visibly drawn button active, including label and arrow.
+        p.round(frame,x,y,zone.width,zone.height,6.,if hot {p.hover} else {p.row});
+        p.text(frame,label,x+9.,y+4.,zone.width-28.,12.,9.,if hot{p.ink}else{p.muted},true);
+        let cx=x+zone.width-13.; let cy=y+12.;
+        p.stripe(frame,&[(cx-2.,cy-3.),(cx+2.,cy),(cx-2.,cy+3.)],p.muted);
     };
     match k {
         CardKind::Scene => {
-            // Film slate: matte border, frame counter, separate manuscript area.
-            p.text(frame,"СЦЕНА",14.,7.,w-82.,10.,8.,bright,true);
-            let take=format!("{:02}",card.id);
-            p.text(frame,&take,w-42.,7.,31.,10.,8.,bright,true);
-            let sheet_h=if detailed {h-65.} else {h-37.};
-            p.round(frame,9.,28.,w-18.,sheet_h.max(58.),3.,p.paper);
-            let preview_y=50.+p.heading(frame,title(card,"Новая сцена"),17.,35.,w-34.,18.,if detailed {2} else {1},p.ink);
+            let x=14.;
+            p.text(frame,"СЦЕНА",x,11.,w-2.*x,10.,8.,p.muted,true);
+            let extra=p.heading(frame,title(card,"Новая сцена"),x,31.,w-2.*x,19.,if detailed {2} else {1},p.ink);
             let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
                 else if !content.is_empty(){content}else{field("scene_goal")};
-            if detailed {
-                let start=preview_y+11.;
-                let n=(((h-39.-start)/18.).floor() as usize).min(3);
-                let mut x=18.;
-                if let Some((image,(iw,ih)))=thumbnail {
-                    if h-37.-start>34. {
-                        let fit=aspect_fit(31.,*iw,*ih);
-                        frame.draw_image(Rectangle::new(p.point(17.,start+2.),p.scale(fit.width,fit.height)),image);
-                        x=53.;
+            let y=61.+extra;
+            let reserved=if detailed {42.} else {12.};
+            let n=(((h-reserved-y)/18.).floor() as usize).min(if detailed {3} else {1});
+            if n>0 {
+                let mut start=x;
+                if detailed {
+                    if let Some((image,(iw,ih)))=thumbnail {
+                        if h-reserved-y>30. {
+                            let fit=aspect_fit(31.,*iw,*ih);
+                            frame.draw_image(Rectangle::new(p.point(x,y+3.),p.scale(fit.width,fit.height)),image);
+                            start+=40.;
+                        }
                     }
                 }
-                if n>0 && !preview.is_empty(){p.passage(frame,preview,x,start,w-x-15.,n);}
-                else if h-44.>start {p.rect(frame,x,start+8.,(w-x-22.)*0.64,1.,p.line);}
-            } else {
-                p.rect(frame,17.,65.,(w-34.)*0.74,1.3,p.line);
-                p.rect(frame,17.,75.,(w-34.)*0.53,1.3,p.line);
+                p.passage(frame,preview,start,y,w-start-x,n);
             }
-            local_action(frame,"Текст сцены",bright,if dark{hex(0x333D45)}else{hex(0x3D4740)},hex(0x536758));
+            if detailed {
+                p.rect(frame,x,h-40.,w-2.*x,1./z.max(0.58),p.row);
+                local_action(frame,"Текст сцены");
+            }
         }
         CardKind::Choice => {
-            // The fan structure is made by three offset paper tabs, not by color badges.
-            p.rect(frame,0.,0.,w,5.,p.head);
-            p.stripe(frame,&[(13.,17.),(20.,17.),(27.,11.)],p.muted);
-            p.stripe(frame,&[(20.,17.),(27.,23.)],p.muted);
-            p.text(frame,"РАЗВИЛКА",36.,9.,w-50.,10.,8.,p.muted,true);
+            // Real disconnected surfaces in idle. The full hitbox becomes visible
+            // only on selection or snap/rejection so the gesture can be confirmed.
+            p.round(frame,0.,0.,w,64.,8.,p.surface);
+            if !emphasized {
+                frame.stroke(&rounded_rect(p.origin,p.scale(w,64.),8.*z),
+                    canvas::Stroke::default().with_color(p.line).with_width(outline_width));
+            }
+            let icon=&[(14.,16.),(22.,16.),(29.,10.)];
+            p.stripe(frame,icon,p.muted);
+            p.stripe(frame,&[(22.,16.),(29.,22.)],p.muted);
+            p.text(frame,"РАЗВИЛКА",37.,8.,w-51.,10.,8.,p.muted,true);
             let name=title(card,"Что выбрать?");
             let prompt=field("choice_prompt");
             let second=detailed&&!prompt.is_empty()&&prompt!=name;
-            let _=p.heading(frame,name,12.,26.,w-24.,17.,if detailed&&!second {2} else {1},p.ink);
-            if second {p.text(frame,prompt,12.,47.,w-24.,11.,9.,p.muted,false);}
+            let _=p.heading(frame,name,13.,26.,w-26.,17.,if detailed&&!second {2} else {1},p.ink);
+            if second {p.text(frame,prompt,13.,48.,w-26.,11.,9.,p.muted,false);}
             let list=choice_rows(card,outgoing,cards);
             for (i,row) in list.rows.iter().enumerate() {
                 let top=row_top(i);
-                let indent=8.+(i as f32*2.).min(7.);
                 let socket=row_socket(card,i);
                 let hot=hover.is_some_and(|m| (m.y-socket.y).abs()<=ROW_H*0.5 &&
-                    m.x>=card.x as f32+indent && m.x<=card.x as f32+w+11./z);
+                    m.x>=card.x as f32+8. && m.x<=card.x as f32+w+11./z);
                 let armed=active_answer.is_some_and(|label|label.trim()==row.title.trim());
-                let bed=if hot||armed {if dark {hex(0x4F6159)} else {hex(0xCFDDD1)}} else {field_bed};
-                p.round(frame,indent,top,w-indent-8.,ROW_H,3.,bed);
-                p.round(frame,indent+5.,top+4.,14.,14.,3.,p.head);
-                if detailed {
-                    p.text(frame,&(i+1).to_string(),indent+9.,top+4.4,11.,9.,7.,bright,true);
-                    p.text(frame,&row.title,indent+25.,top+3.,w-indent-if row.linked(){45.}else{94.},12.,9.,p.ink,true);
-                    if row.linked() {
-                        p.stripe(frame,&[(w-17.,top+7.),(w-13.,top+11.),(w-17.,top+15.)],p.muted);
+                let bed=if hot||armed {p.hover} else if emphasized {p.row} else {p.surface};
+                let row_path=rounded_rect(p.point(8.,top),p.scale(w-13.,ROW_H),5.*z);
+                frame.fill(&row_path,bed);
+                if !emphasized {
+                    frame.stroke(&row_path,canvas::Stroke::default().with_color(p.line).with_width(outline_width));
+                }
+                if z>=0.44 {
+                    // Center text independently of zoom; the port geometry stays in model units.
+                    let y=top+(ROW_H-p.font_px(12.,9.)/z)*0.45;
+                    p.text(frame,&row.title,16.,y,w-if row.linked(){41.}else if detailed{88.}else{33.},12.,9.,p.ink,false);
+                    if row.linked() && !row_has_physical_socket(row,outgoing) {
+                        p.stripe(frame,&[(w-22.,top+7.),(w-18.,top+11.),(w-22.,top+15.)],p.muted);
                     }
                 } else {
-                    p.rect(frame,indent+26.,top+8.,(w-indent-46.)*(0.62-0.09*(i.min(4) as f32)),2.,p.muted);
+                    p.rect(frame,16.,top+10.,(w-36.)*0.68,1.4/z.max(0.25),p.line);
                 }
                 if z>=0.44 && row_has_physical_socket(row,outgoing) {
                     let center=p.point(w,top+ROW_H*0.5);
                     let radius=if hot||armed {6.2} else {4.0};
-                    let stroke=if hot {pal_accent()} else {p.muted};
+                    let stroke=if hot||armed {board_accent()} else {p.muted};
                     let port=if row.linked() {
-                        rounded_rect(Point::new(center.x-radius,center.y-radius),Size::new(2.*radius,2.*radius),1.5)
+                        rounded_rect(Point::new(center.x-radius,center.y-radius),Size::new(2.*radius,2.*radius),2.)
                     } else {canvas::Path::circle(center,radius)};
-                    frame.fill(&port,if armed||hot {pal_accent()} else if row.linked(){p.muted}else{surface});
+                    frame.fill(&port,if armed||hot {board_accent()} else if row.linked(){p.muted}else{surface});
                     frame.stroke(&port,canvas::Stroke::default().with_color(stroke).with_width(1.3));
                 }
-                if !row.linked() && detailed && !hot {
-                    p.text(frame,"связать",w-64.,top+6.,48.,9.,8.,p.muted,false);
+                if !row.linked() && detailed {
+                    let tone=if hot{board_accent()}else{p.muted};
+                    p.rect(frame,w-61.,top+10.5,6.,1./z,tone);
+                    p.rect(frame,w-58.5,top+8.,1./z,6.,tone);
+                    p.text(frame,"Цель",w-50.,top+4.,39.,10.,8.,tone,true);
                 }
             }
             if list.rows.is_empty() {
-                p.round(frame,9.,CHOICE_TITLE_BOTTOM,w-18.,ROW_H,3.,field_bed);
-                if detailed {p.text(frame,"Добавьте варианты в свойствах",17.,CHOICE_TITLE_BOTTOM+4.,w-34.,11.,9.,p.muted,false);}
+                p.round(frame,8.,CHOICE_TITLE_BOTTOM,w-13.,ROW_H,5.,p.row);
+                if detailed {p.text(frame,"Добавьте варианты в свойствах",16.,CHOICE_TITLE_BOTTOM+4.,w-32.,11.,9.,p.muted,false);}
             } else if list.hidden>0 && detailed {
-                let y=(row_top(list.rows.len())+1.).min(h-17.);
-                p.text(frame,&format!("Ещё {}",list.hidden),15.,y,w-34.,10.,8.,p.muted,true);
+                let y=row_top(list.rows.len()).min(h-20.);
+                p.round(frame,8.,y,(w-16.).min(66.),17.,5.,p.row);
+                p.text(frame,&format!("Ещё {}",list.hidden),16.,y+2.,50.,10.,8.,p.muted,true);
             }
         }
         CardKind::Ending => {
-            // Terminal silhouette: a closed final seal and no forward action.
-            p.round(frame,w-28.,12.,17.,h-24.,8.,film);
-            p.round(frame,w-24.,21.,9.,9.,3.,warm);
-            p.text(frame,"ФИНАЛ",15.,11.,w-56.,10.,8.,p.muted,true);
-            let extra=p.heading(frame,title(card,"Финал"),15.,30.,w-52.,20.,if detailed{2}else{1},p.ink);
+            // The check is content, never a button or a misleading output port.
+            let (cx,cy)=(28.,34.);
+            p.circle(frame,cx,cy,14.,p.row);
+            p.stripe(frame,&[(cx-5.,cy),(cx-1.6,cy+3.3),(cx+5.4,cy-4.)],p.ink);
+            let x=49.;
+            p.text(frame,"ФИНАЛ",x,12.,w-x-16.,10.,8.,p.muted,true);
+            let extra=p.heading(frame,title(card,"Финал"),x,29.,w-x-16.,18.,if detailed{2}else{1},p.ink);
             let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
-            let y=59.+extra;
+            let y=58.+extra;
             let n=(((h-37.-y)/18.).floor() as usize).min(2);
-            if detailed && !result.is_empty() && n>0 {p.passage(frame,result,15.,y,w-55.,n);}
-            local_action(frame,"Смотреть финал",p.ink,field_bed,if dark{hex(0x49584E)}else{hex(0xD4DDD0)});
+            if detailed && !result.is_empty() && n>0 {p.passage(frame,result,x,y,w-x-16.,n);}
+            local_action(frame,"Смотреть финал");
         }
         CardKind::Note => {
-            let triangle=canvas::Path::new(|b| {
-                b.move_to(p.point(w-14.,0.));b.line_to(p.point(w,14.));b.line_to(p.point(w-14.,14.));b.close();
+            // A square-cornered annotation with a quiet chat cue; it isn't a manuscript page.
+            let icon=canvas::Path::new(|b| {
+                b.move_to(p.point(14.,10.));b.line_to(p.point(27.,10.));b.line_to(p.point(27.,19.));
+                b.line_to(p.point(20.,19.));b.line_to(p.point(16.,22.));b.line_to(p.point(16.,19.));
+                b.line_to(p.point(14.,19.));b.close();
             });
-            frame.fill(&triangle,if dark{hex(0x55584C)}else{hex(0xE0D9BE)});
-            let rule=if dark {hex(0x656757)} else {hex(0xC6BC9C)};
-            p.rect(frame,12.,6.,2.,h-16.,rule);
-            p.text(frame,caption,22.,10.,w-47.,10.,8.,p.muted,true);
-            let x0=22.;
-            let extra=p.heading(frame,title(card,"Заметка"),x0,29.,w-41.,16.,if detailed{2}else{1},p.ink);
+            frame.stroke(&icon,canvas::Stroke::default().with_color(p.muted).with_width(z.max(1.)));
+            p.text(frame,caption,35.,9.,w-50.,10.,8.,p.muted,true);
+            let x0=14.;
+            let extra=p.heading(frame,title(card,"Заметка"),x0,31.,w-2.*x0,17.,if detailed{2}else{1},p.ink);
             if detailed {
-                let y=55.+extra;
+                let y=56.+extra;
                 let x=if let Some((image,(iw,ih)))=thumbnail {
                     let fit=aspect_fit(47.,*iw,*ih);
                     frame.draw_image(Rectangle::new(p.point(x0,y+3.),p.scale(fit.width,fit.height)),image);
@@ -472,21 +500,21 @@ pub(super) fn draw_card(
                 let reserved=if note {39.} else {11.};
                 let max=(((h-y-reserved)/18.).floor() as usize).min(4);
                 if max>0 {p.passage(frame,content,x,y,w-x-14.,max);}
-                if note {local_action(frame,"Править заметку",p.ink,field_bed,if dark{hex(0x49584E)}else{hex(0xD4DDD0)});}
+                if note {local_action(frame,"Править заметку");}
             }
         }
         CardKind::Speech|CardKind::Logic => {
             if k==CardKind::Speech {
-                p.round(frame,9.,10.,3.,h-20.,1.5,p.muted);
-                p.stripe(frame,&[(22.,18.),(27.,10.),(27.,17.)],p.muted);
+                p.stripe(frame,&[(15.,17.),(19.,11.),(19.,17.)],p.muted);
+                p.stripe(frame,&[(22.,17.),(26.,11.),(26.,17.)],p.muted);
             } else {
                 let diamond=canvas::Path::new(|b| {
                     b.move_to(p.point(21.,8.));b.line_to(p.point(28.,15.));b.line_to(p.point(21.,22.));b.line_to(p.point(14.,15.));b.close();
                 });
-                frame.fill(&diamond,p.head);
+                frame.stroke(&diamond,canvas::Stroke::default().with_color(p.muted).with_width(z.max(1.)));
             }
             p.text(frame,caption,35.,9.,w-48.,10.,8.,p.muted,true);
-            let x=if k==CardKind::Speech{20.}else{13.};
+            let x=14.;
             let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
             if detailed {
                 let fields=visible_card_fields(card);
@@ -500,8 +528,46 @@ pub(super) fn draw_card(
             }
         }
     }
-    frame.stroke(&body,canvas::Stroke::default().with_color(outline).with_width(outline_width));
+    if k==CardKind::Note && !emphasized {
+        // Unclosed corner brackets distinguish annotations in grayscale too.
+        for (x,y,dx,dy) in [(0.,0.,1.,1.),(w,0.,-1.,1.),(0.,h,1.,-1.),(w,h,-1.,-1.)] {
+            p.stripe(frame,&[(x+dx*11.,y),(x,y),(x,y+dy*11.)],p.muted);
+        }
+    } else if k!=CardKind::Choice || emphasized {
+        frame.stroke(&body,canvas::Stroke::default().with_color(outline).with_width(outline_width));
+    }
     surface
+}
+
+/// A faint guide associates detached choice rows with an occupied legacy
+/// anchor. It is not a transition and never changes the anchor or hit area.
+pub(super) fn draw_choice_anchor_guide(
+    frame:&mut Frame, card:&BoardCard, side:&str, z:f32,
+    outgoing:&[&BoardConnection], cards:&HashMap<i64,&BoardCard>,
+) {
+    if side=="top" { return; }
+    let p=CardPaint::new(card,z);
+    let list=choice_rows(card,outgoing,cards);
+    let (w,h)=(p.size.width,p.size.height);
+    let visible_bottom=row_top(list.rows.len().saturating_sub(1))+ROW_H;
+    let bottom=if list.hidden>0 && z>=0.58 {visible_bottom.max(row_top(list.rows.len()).min(h-20.)+17.)}
+        else {visible_bottom};
+    let thickness=1./z;
+    let dash=|frame:&mut Frame,x:f32,a:f32,b:f32| {
+        let mut y=a;
+        while y<b {
+            p.rect(frame,x-thickness*0.5,y,thickness,(b-y).min(2.5/z),p.muted);
+            y+=5./z;
+        }
+    };
+    if side=="bottom" {
+        dash(frame,w*0.5,bottom+1.,h);
+    } else if h*0.5>64. {
+        let inset=if side=="left" {8.} else {w-5.};
+        if h*0.5>bottom { dash(frame,inset,bottom+1.,h*0.5); }
+        let (x,width)=if side=="left" {(0.,inset)} else {(inset,w-inset)};
+        p.rect(frame,x,h*0.5-thickness*0.5,width,thickness,p.muted);
+    }
 }
 
 pub(super) fn terminal_port(frame: &mut Frame, point: Point, radius: f32, stroke: Color, fill: Color) {
