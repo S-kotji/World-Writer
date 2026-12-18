@@ -9,28 +9,104 @@ pub(super) enum BoardPreview {
     Reading { session: PlaySession, route: Vec<i64> },
 }
 
-pub(super) fn board_port_at(cards: &[BoardCard], at: Point, zoom: f32) -> Option<(i64, &'static str)> {
-    let radius = 10.0 / zoom.max(0.01);
-    for c in cards.iter().rev() {
-        let candidate = ["left","right","top","bottom"].into_iter().map(|anchor| {
-            let p = graph_anchor_point(c, anchor);
-            ((at.x-p.x).hypot(at.y-p.y), anchor)
-        }).min_by(|a,b| a.0.total_cmp(&b.0));
-        if let Some((dist, anchor)) = candidate {
-            if dist <= radius { return Some((c.id,anchor)); }
-        }
-        // A port hidden beneath a card is not interactable.
-        if node_contains(c,at) { return None; }
+const HANDLE_RADIUS_PX: f32 = 13.;
+const SNAP_RADIUS_PX: f32 = 13.;
+const BOARD_SIDES: [&str; 4] = ["right","left","top","bottom"];
+
+fn nearest_card_port(card: &BoardCard, at: Point) -> (f32, &'static str) {
+    BOARD_SIDES.into_iter().map(|anchor| {
+        let p = graph_anchor_point(card,anchor);
+        ((at.x-p.x).hypot(at.y-p.y),anchor)
+    }).min_by(|a,b|a.0.total_cmp(&b.0)).expect("four anchors")
+}
+
+fn visible_gap_port(cards: &[BoardCard], at: Point, radius: f32) -> Option<(i64,&'static str)> {
+    let mut best = None::<(f32,i64,&'static str)>;
+    for (index,card) in cards.iter().enumerate().rev() {
+        let (distance,anchor) = nearest_card_port(card,at);
+        if distance > radius || best.is_some_and(|(d,_,_)|distance>=d) { continue; }
+        let p = graph_anchor_point(card,anchor);
+        // Prefer the closest port. On a tie keep the topmost card, not the last scanned.
+        if cards[index+1..].iter().any(|above|node_contains(above,p)) { continue; }
+        best=Some((distance,card.id,anchor));
     }
-    None
+    best.map(|(_,id,anchor)|(id,anchor))
+}
+
+pub(super) fn board_port_at(cards: &[BoardCard], at: Point, zoom: f32) -> Option<(i64, &'static str)> {
+    let radius=HANDLE_RADIUS_PX/zoom.max(0.01);
+    if let Some(card)=cards.iter().rev().find(|c|node_contains(c,at)) {
+        let (dist,anchor)=nearest_card_port(card,at);
+        return (dist<=radius).then_some((card.id,anchor));
+    }
+    visible_gap_port(cards,at,radius)
 }
 
 pub(super) fn board_target_at(cards: &[BoardCard], at: Point, zoom: f32, src: i64) -> Option<(i64,&'static str)> {
-    board_port_at(cards, at, zoom).or_else(|| {
-        let b = cards.iter().rev().find(|c| node_contains(c,at))?;
-        let a = cards.iter().find(|c| c.id == src)?;
-        Some((b.id, graph_anchor_pair(a,b).1))
-    })
+    let radius=SNAP_RADIUS_PX/zoom.max(0.01);
+    if let Some(target)=cards.iter().rev().find(|c|node_contains(c,at)) {
+        let (dist,anchor)=nearest_card_port(target,at);
+        let source=cards.iter().find(|c|c.id==src)?;
+        // A body always belongs to its topmost card, even when a neighbor's port is closer.
+        return Some((target.id,if dist<=radius {anchor} else {graph_anchor_pair(source,target).1}));
+    }
+    visible_gap_port(cards,at,radius)
+}
+
+pub(super) struct CableTarget {
+    pub id: i64,
+    pub anchor: &'static str,
+    pub error: Option<String>,
+}
+
+pub(super) fn cable_target(cards: &[BoardCard], edges: &[BoardConnection], point: Point, z: f32, src: i64) -> Option<CableTarget> {
+    let (id,anchor)=board_target_at(cards,point,z,src)?;
+    Some(CableTarget {id,anchor,error:link_candidate(cards,edges,src,id).err()})
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BoardCableMenu {
+    pub from: i64,
+    pub board_id: i64,
+    pub source_anchor: &'static str,
+    pub target_anchor: &'static str,
+    pub drop: Point,
+}
+
+pub(super) fn cable_spawn_position(cards: &[BoardCard], menu: BoardCableMenu, kind: &str) -> Option<(f64,f64)> {
+    let (w,h) = new_story_dimensions(kind)?;
+    let (dx,dy) = match menu.target_anchor {
+        "left" => (0.,h/2.),
+        "right" => (w,h/2.),
+        "top" => (w/2.,0.),
+        "bottom" => (w/2.,h),
+        _ => return None,
+    };
+    let (x,y)=(menu.drop.x as f64-dx,menu.drop.y as f64-dy);
+    if !x.is_finite() || !y.is_finite() { return None; }
+    let covered = cards.iter().any(|c| {
+        let size=card_size(c);
+        x<c.x+size.width as f64+5. && x+w+5.>c.x &&
+            y<c.y+size.height as f64+5. && y+h+5.>c.y
+    });
+    (!covered).then_some((x,y))
+}
+
+pub(super) fn cable_spawn_menu(cards: &[BoardCard], edges: &[BoardConnection], from: i64, anchor: &'static str, drop: Point, z: f32) -> Option<BoardCableMenu> {
+    let source=cards.iter().find(|c|c.id==from)?;
+    if story_node_type(&source.card_type).is_none() || source.card_type=="ending" { return None; }
+    if source.card_type=="condition" && infer_connection_type(source,edges)=="next" { return None; }
+    let active=graph_anchor_point(source,anchor);
+    if (drop.x-active.x).hypot(drop.y-active.y)*z < 15. { return None; }
+    // Keep the drop point anchored. Try the facing side first; only flip to a
+    // different side when fitting a new rectangle would cover an existing card.
+    let preferred=opposite_graph_anchor(anchor);
+    std::iter::once(preferred).chain(BOARD_SIDES.into_iter().filter(|s|*s!=preferred))
+        .map(|target_anchor|BoardCableMenu {from,board_id:source.board_id,source_anchor:anchor,target_anchor,drop})
+        .max_by_key(|menu| {
+            let room=["scene","choice","ending"].into_iter().filter(|kind|cable_spawn_position(cards,*menu,kind).is_some()).count();
+            (room,menu.target_anchor==preferred,std::cmp::Reverse(BOARD_SIDES.iter().position(|a|*a==menu.target_anchor)))
+        }).filter(|menu|["scene","choice","ending"].into_iter().any(|kind|cable_spawn_position(cards,*menu,kind).is_some()))
 }
 
 // Legacy files can contain several meaningful links to the same destination; only
@@ -39,13 +115,18 @@ pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src
     if src == dst { return Err("Карточку нельзя соединить с собой".into()); }
     let source = cards.iter().find(|c| c.id == src).ok_or("Исходная карточка не найдена")?;
     let target = cards.iter().find(|c| c.id == dst).ok_or("Целевая карточка не найдена")?;
+    if source.board_id != target.board_id { return Err("Карточки находятся на разных досках".into()); }
     let kind = infer_connection_type(source, edges);
     if source.card_type == "ending" { return Err("Из финала не должно быть переходов".into()); }
     if source.card_type == "condition" && kind == "next" { return Err("У условия уже есть ветки «Да» и «Нет»".into()); }
     let label = if kind == "choice" {
         let values = card_field_values(&source.extra_json);
         let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
-        let next = options.iter().find(|o| !edges.iter().any(|e| e.source_card_id == src && e.label.trim().to_lowercase() == o.to_lowercase()));
+        let next = options.iter().find(|o| !edges.iter().any(|e| {
+            if e.source_card_id != src || e.board_id != source.board_id { return false; }
+            let Some(destination)=cards.iter().find(|c|c.id==e.target_card_id && c.board_id==source.board_id && story_node_type(&c.card_type).is_some()) else { return false; };
+            effective_choice_label(e,destination).trim().to_lowercase()==o.to_lowercase()
+        }));
         if !options.is_empty() && next.is_none() { return Err("Все ответы уже соединены. Добавьте вариант в карточке выбора".into()); }
         next.cloned().unwrap_or_else(|| {
             let fields = card_field_values(&target.extra_json);
@@ -53,16 +134,31 @@ pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src
                 .map(str::to_owned).unwrap_or_else(|| target.title.trim().to_string())
         })
     } else { String::new() };
-    if edges.iter().any(|e| e.source_card_id == src && e.target_card_id == dst &&
-        (e.connection_type == kind || (kind == "next" && matches!(e.connection_type.as_str(),"arrow"|""))) && (kind != "choice" || e.label.trim().to_lowercase()==label.trim().to_lowercase())) {
+    if edges.iter().any(|e| e.source_card_id == src && e.target_card_id == dst && e.board_id == source.board_id &&
+        if kind=="choice" {
+            effective_choice_label(e,target).trim().to_lowercase()==label.trim().to_lowercase()
+        } else {
+            e.connection_type == kind || (kind == "next" && matches!(e.connection_type.as_str(),"arrow"|""))
+        }) {
         return Err("Эта связь уже есть".into());
     }
     Ok((kind,label))
 }
 
+fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->String {
+    if !edge.label.trim().is_empty() { return edge.label.trim().into(); }
+    let title=target.title.trim();
+    let title=if title.is_empty() {story_node_type(&target.card_type).map_or("Карточка",|t|t.title)} else {title};
+    match edge.connection_type.as_str() {
+        "true" => format!("Да: {title}"),
+        "false" => format!("Нет: {title}"),
+        _ => title.into(),
+    }
+}
+
 pub(super) fn is_edit(m:&Message)->bool {
     use Message::*;
-    matches!(m, GraphPress{..}|GraphPortPress{..}|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
+    matches!(m, GraphPress{..}|GraphPortPress{..}|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
         DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
@@ -74,7 +170,7 @@ pub(super) fn is_edit(m:&Message)->bool {
 impl App {
     pub(super) fn cancel_board_link(&mut self) {
         self.link_mode = false; self.link_from = None;
-        self.port_from = None; self.port_pointer = None; self.board_port_anchor = None;
+        self.port_from = None; self.port_pointer = None; self.board_port_anchor = None; self.board_cable_menu = None;
     }
 
     pub(super) fn connect_board_cards(&mut self, src:i64, dst:i64, sa:Option<&'static str>, ta:Option<&'static str>) {
@@ -201,6 +297,29 @@ impl App {
         }
         column![bar,tools.wrap()].spacing(5).into()
     }
+    fn board_cable_popup<'a>(&self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
+        use iced::widget::vertical_space;
+        let view=self.board_viewport.get().unwrap_or(Size::new(self.editor_width(),(self.window_h-200.).max(150.)));
+        let point=graph_model_to_screen(menu.drop,self.board_zoom,self.graph_offset);
+        const W:f32=155.;
+        const H:f32=151.;
+        let x=(if point.x+W+14.<=view.width {point.x+10.} else {point.x-W-10.}).clamp(0.,(view.width-W).max(0.));
+        let y=(point.y-12.).clamp(0.,(view.height-H).max(0.));
+        let mut choices=Column::new().spacing(3).push(text("Добавить и связать").size(FONT_SMALL).color(pal_muted()));
+        for (kind,title) in [("scene","Сцена"),("choice","Выбор"),("ending","Финал")] {
+            choices=choices.push(button(text(title).size(FONT_UI)).width(Length::Fill).padding([4,8]).style(ui_btn_style(false))
+                .on_press_maybe(cable_spawn_position(&self.graph_cards,menu,kind).is_some().then_some(Message::GraphCableSpawn(kind))));
+        }
+        choices=choices.push(text_btn("Отмена",Message::GraphCableCancel).width(Length::Fill));
+        let popup=mouse_area(container(choices).width(Length::Fixed(W)).padding(8).style(popup_box_style)).on_press(Message::Noop);
+        let backdrop=mouse_area(container(horizontal_space()).width(Length::Fill).height(Length::Fill))
+            .on_press(Message::GraphCableCancel).on_right_press(Message::GraphCableCancel);
+        Stack::new().push(graph).push(backdrop).push(column![
+            vertical_space().height(Length::Fixed(y)),
+            row![horizontal_space().width(Length::Fixed(x)),popup],
+        ]).width(Length::Fill).height(Length::Fill).into()
+    }
+
     pub(super) fn board_body(&self) -> Element<'_,Message> {
         if let Some(preview) = &self.board_preview { return self.board_reader(preview); }
         if self.graph_cards.is_empty() {
@@ -216,9 +335,13 @@ impl App {
             viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
             pan_active:self.graph_pan_last.is_some(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,
-            port_from:self.port_from.or(self.link_from),port_pointer:self.port_pointer,port_anchor:self.board_port_anchor,link_mode:self.link_mode,
+            port_from:self.port_from.or(self.link_from).or(self.board_cable_menu.map(|m|m.from)),
+            port_pointer:self.port_pointer.or(self.board_cable_menu.map(|m|(m.drop.x,m.drop.y))),
+            port_anchor:self.board_port_anchor.or(self.board_cable_menu.map(|m|m.source_anchor)),
+            pending_target_anchor:self.board_cable_menu.map(|m|m.target_anchor), link_mode:self.link_mode,
             selected_edge:self.selected_edge, multi:&self.board_multi, band:self.board_band,
         });
+        let graph=if let Some(menu)=self.board_cable_menu { self.board_cable_popup(graph,menu) } else { graph };
         column![graph,hline(),self.board_context_actions()].height(Length::Fill).into()
     }
 
@@ -291,6 +414,93 @@ mod tests {
         a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
         assert!(!a.link_mode && a.link_from.is_none());
     }
+    #[test]
+    fn nearby_ports_do_not_let_reverse_z_order_steal_the_nearer_socket() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let left=db.create_board_card(b,"Слева","scene",0.,0.).unwrap();
+        let right=db.create_board_card(b,"Справа","scene",386.,0.).unwrap();
+        let from=db.create_board_card(b,"Источник","scene",460.,-520.).unwrap();
+        a.load_graph();
+        let gap=Point::new(366.,115.);
+        assert_eq!(board_port_at(&a.graph_cards,gap,0.46),Some((left,"right")));
+        assert_eq!(board_target_at(&a.graph_cards,gap,0.46,from),Some((left,"right")));
+        // At x=387 the right body owns the pointer, despite overlapping magnetic zones.
+        assert_eq!(board_target_at(&a.graph_cards,Point::new(387.,115.),0.46,from),Some((right,"left")));
+        a.graph_cards[1].x=359.;
+        assert_eq!(board_target_at(&a.graph_cards,Point::new(359.5,118.),0.46,from),Some((right,"left")));
+    }
+
+    #[test]
+    fn dropping_on_blank_only_prepares_intent_then_creates_atomically_without_moving_camera() {
+        let (d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let src=db.create_board_card(b,"Начало","scene",0.,0.).unwrap();
+        a.load_graph(); a.board_zoom=0.46; a.graph_offset=(-75.,97.);
+        let at=Point::new(710.,360.);
+        let before=changes(&a);
+        for _ in 0..2 {
+            run(&mut a,Message::GraphPortPress{id:src,anchor:"right"});
+            run(&mut a,Message::GraphMove{x:at.x,y:at.y});
+            run(&mut a,Message::GraphDrop{x:at.x,y:at.y});
+            assert!(a.board_cable_menu.is_some());
+            assert_eq!(changes(&a),before);
+            if a.status.contains("Выберите") && a.graph_cards.len()==1 {
+                a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+                assert!(a.board_cable_menu.is_none()); assert_eq!(changes(&a),before);
+            }
+        }
+        run(&mut a,Message::GraphPortPress{id:src,anchor:"right"});
+        run(&mut a,Message::GraphMove{x:at.x,y:at.y});
+        run(&mut a,Message::GraphDrop{x:at.x,y:at.y});
+        let menu=a.board_cable_menu.unwrap();
+        run(&mut a,Message::GraphCableSpawn("choice"));
+        assert!(a.board_cable_menu.is_none() && a.quick_edit_open());
+        assert_eq!((a.board_zoom,a.graph_offset),(0.46,(-75.,97.)));
+        let reopened=ProjectDatabase::open(d.path().join("Доска.nw")).unwrap();
+        let cards=reopened.list_board_cards(b).unwrap();
+        let edges=reopened.list_board_connections(b).unwrap();
+        assert_eq!((cards.len(),edges.len()),(2,1));
+        assert_eq!(edges[0].source_anchor,"right");
+        assert_eq!(edges[0].target_anchor,menu.target_anchor);
+        assert_eq!(graph_anchor_point(&cards[1], &edges[0].target_anchor),at);
+    }
+
+    #[test]
+    fn rejected_atomic_spawn_keeps_intent_and_no_orphan() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let src=db.create_board_card(b,"Начало","scene",0.,0.).unwrap();
+        db.connection().execute_batch("CREATE TRIGGER reject_spawn BEFORE INSERT ON board_connections BEGIN SELECT RAISE(ABORT,'rollback test'); END;").unwrap();
+        a.load_graph();
+        run(&mut a,Message::GraphPortPress{id:src,anchor:"right"});
+        run(&mut a,Message::GraphMove{x:700.,y:390.});
+        run(&mut a,Message::GraphDrop{x:700.,y:390.});
+        run(&mut a,Message::GraphCableSpawn("ending"));
+        assert!(a.status.contains("rollback test"));
+        assert!(a.board_cable_menu.is_some() && !a.quick_edit_open());
+        let db=&a.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(b).unwrap().len(),1);
+        assert!(db.list_board_connections(b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn atlas_and_unlabelled_legacy_connections_are_compared_like_story_answers() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let c=db.create_board_card(b,"Выбор","choice",0.,0.).unwrap();
+        let e=db.create_board_card(b,"Мост","ending",600.,0.).unwrap();
+        let n=db.create_board_card(b,"Атлас","note",600.,300.).unwrap();
+        db.update_board_card(c,&BoardCardPatch{extra_json:Some(json!({"choice_options":["Мост"]}).to_string()),..Default::default()}).unwrap();
+        db.create_board_connection(b,c,n,&ConnectionSpec{label:"Мост".into(),..Default::default()}).unwrap();
+        a.load_graph();
+        assert_eq!(link_candidate(&a.graph_cards,&a.graph_edges,c,e),Ok(("choice","Мост".into())));
+        let db=&a.project.as_ref().unwrap().db;
+        db.create_board_connection(b,c,e,&Default::default()).unwrap();
+        a.load_graph();
+        assert!(link_candidate(&a.graph_cards,&a.graph_edges,c,e).is_err());
+    }
+
     #[test]
     fn labelled_legacy_arrow_is_one_transition_but_distinct_choices_may_share_their_target() {
         let (_d,mut a,b)=app();

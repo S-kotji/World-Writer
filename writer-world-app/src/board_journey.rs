@@ -155,6 +155,10 @@ impl App {
     }
 
     pub(super) fn create_story_step(&mut self, from: Option<i64>, kind: &'static str) -> Task<Message> {
+        self.create_story_step_with_drop(from,kind,None)
+    }
+
+    pub(super) fn create_story_step_with_drop(&mut self, from:Option<i64>,kind:&'static str, drop:Option<BoardCableMenu>) -> Task<Message> {
         if !self.graph_view || self.board_preview.is_some() || !self.persist_board_quick() { return Task::none(); }
         if self.card_edit.is_some() && !self.persist_card_edit(true) { return Task::none(); }
         let Some(info) = story_node_type(kind) else { return Task::none(); };
@@ -162,6 +166,13 @@ impl App {
         if !matches!(kind, "scene" | "choice" | "ending") || (from.is_none() && !self.graph_cards.is_empty()) { return Task::none(); }
         let Some(project) = &self.project else { return Task::none(); };
         let Ok(Some(board)) = project.db.get_default_board() else { return Task::none(); };
+        let dropped = if let Some(menu)=drop {
+            if menu.board_id!=board.id || Some(menu.from)!=from { self.board_cable_menu=None; return Task::none(); }
+            let Some(pos)=board_workspace::cable_spawn_position(&self.graph_cards,menu,kind) else {
+                self.status="В этом месте не помещается карточка".into(); return Task::none();
+            };
+            Some((menu,pos))
+        } else { None };
         let title = match (from, kind) {
             (None, _) => "Первая сцена",
             (_, "scene") => "Новая сцена",
@@ -175,7 +186,10 @@ impl App {
             let Some(card) = self.graph_cards.iter().find(|c| c.id == id && c.board_id == board.id) else { return Task::none(); };
             let outgoing: Vec<_> = self.story_outgoing(id).cloned().collect();
             let kind = infer_connection_type(card, &outgoing);
-            if !can_append(card, outgoing.len()) || (card.card_type == "condition" && kind == "next") {
+            let allowed = if dropped.is_some() {
+                story_node_type(&card.card_type).is_some() && card.card_type != "ending"
+            } else { can_append(card,outgoing.len()) };
+            if !allowed || (card.card_type == "condition" && kind == "next") {
                 self.status = "У карточки уже задано продолжение".into();
                 return Task::none();
             }
@@ -201,9 +215,16 @@ impl App {
                     prompt_for_answer = true;
                 }
             }
-            transition = Some((id, ConnectionSpec { connection_type: kind.into(), label, ..Default::default() }));
-            let slot = card.y + if kind == "choice" { 208. * outgoing.len() as f64 } else { 0. };
-            self.free_story_slot(card.x + card_size(card).width as f64 + 68., slot, card_w, card_h)
+            let mut spec=ConnectionSpec {connection_type:kind.into(),label,..Default::default()};
+            if let Some((menu,_))=dropped {
+                spec.source_anchor=menu.source_anchor.into();
+                spec.target_anchor=menu.target_anchor.into();
+            }
+            transition=Some((id,spec));
+            if let Some((_,pos))=dropped { pos } else {
+                let slot = card.y + if kind == "choice" { 208. * outgoing.len() as f64 } else { 0. };
+                self.free_story_slot(card.x + card_size(card).width as f64 + 68., slot, card_w, card_h)
+            }
         } else {
             self.board_view_origin()
         };
@@ -227,7 +248,7 @@ impl App {
         self.cancel_board_link();
         self.load_graph();
         self.select_story_card(id, false);
-        self.reveal_story_card(id, from);
+        if dropped.is_none() { self.reveal_story_card(id, from); }
         self.board_author.quick = Some(QuickEdit {
             title: Some((id, title.into())),
             answer: edge.filter(|_| prompt_for_answer).zip(transition.map(|(_, spec)| spec.label)),
@@ -371,9 +392,12 @@ impl App {
                 story_btn("Готово", Message::BoardQuickSave, true),
                 story_btn("Оставить как есть", Message::BoardQuickCancel, false),
             ].spacing(6).wrap());
-        } else if self.link_mode || self.port_from.is_some() {
-            let hint = if self.link_from.is_some() || self.port_from.is_some() { "Укажите карточку, к которой ведёт переход." } else { "Укажите, откуда начинается переход." };
-            content = content.push(row![story_hint(hint),story_btn("Отменить связь",Message::Tool(Tool::BoardSelect),false)].spacing(8).wrap());
+        } else if self.link_mode || self.port_from.is_some() || self.board_cable_menu.is_some() {
+            let hint = if self.board_cable_menu.is_some() { "Выберите, какую карточку создать." }
+                else if self.port_from.is_some() { "Отпустите на карточке или создайте новую в пустом месте." }
+                else if self.link_from.is_some() { "Укажите карточку, к которой ведёт переход." }
+                else { "Укажите, откуда начинается переход." };
+            content = content.push(row![story_hint(hint),story_btn("Отменить связь",Message::GraphCableCancel,false)].spacing(8).wrap());
         } else if let Some(card) = self.selected.and_then(|id| self.graph_cards.iter().find(|c| c.id == id)) {
             let label = story_node_type(&card.card_type).map_or("Карточка", |typ| typ.title);
             let outgoing: Vec<_> = self.story_outgoing(card.id).collect();
