@@ -65,6 +65,7 @@ pub(super) fn is_edit(m:&Message)->bool {
     matches!(m, GraphPress{..}|GraphPortPress{..}|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
         DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
+        BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
         CtxAction(super::CtxAction::ObjAddToBoard|super::CtxAction::BoardDelete|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
         Tool(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches)|
         MenuItem(super::Tool::Link|super::Tool::AddNode|super::Tool::DeleteNode|super::Tool::FlowLayout|super::Tool::ChoiceBranches))
@@ -170,59 +171,55 @@ impl App {
         }
     }
 
-    pub(super) fn board_tools(&self)->Element<'_,Message> {
+    pub(super) fn board_tools(&self) -> Element<'_,Message> {
         if self.board_preview.is_some() {
             return row![text("Прохождение").size(FONT_UI),horizontal_space(),text_btn("Выйти",Message::BoardPlayExit)]
                 .align_y(iced::alignment::Vertical::Center).spacing(8).into();
         }
-        let add=pick_list(STORY_NODE_TYPES.iter().map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
-            let k=STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
+        if self.graph_cards.is_empty() { return Row::new().into(); }
+        let bar = row![
+            text_btn("Пройти историю",Message::BoardPlayOpen).style(ui_btn_style(true)),
+            text_btn(if self.board_author.more { "Скрыть инструменты" } else { "Инструменты" },Message::BoardMore),
+        ].spacing(6).wrap();
+        if !self.board_author.more { return bar.into(); }
+        let add = pick_list(STORY_NODE_TYPES.iter().map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
+            let k = STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
             Message::BoardAddCard(k.into())
-        }).placeholder("+ Узел").width(Length::Fixed(110.)).padding([5,8]).style(combo_style).menu_style(combo_menu_style);
-        let valid=!self.graph_cards.is_empty();
-        let tools=Row::new().spacing(5).push(add)
-            .push(button(text(if self.link_mode {"Отмена связи"} else {"Связать"}).size(FONT_UI)).padding([5,8])
-                .style(ui_btn_style(self.link_mode)).on_press_maybe((self.graph_cards.len()>1).then_some(Message::Tool(Tool::Link))))
-            .push(button(text("Проверить").size(FONT_UI)).padding([5,8]).style(ui_btn_style(false))
-                .on_press_maybe(valid.then_some(Message::Tool(Tool::FlowValidate))))
-            .push(button(text("Пройти").size(FONT_UI)).padding([5,10]).style(ui_btn_style(valid))
-                .on_press_maybe(valid.then_some(Message::BoardPlayOpen))).wrap();
-        let selected=self.selected.and_then(|id|self.graph_cards.iter().find(|c|c.id==id));
-        let mut detail=Row::new().spacing(5).align_y(iced::alignment::Vertical::Center);
-        if self.link_mode || self.port_from.is_some() {
-            let hint=if self.link_from.is_some() || self.port_from.is_some() {"Укажите цель · Esc для отмены"} else {"Укажите исходную карточку · Esc для отмены"};
-            detail=detail.push(text(hint).size(FONT_SMALL).color(pal_muted()));
-        } else if let Some(c)=selected {
-            detail=detail.push(text(clip_chars(&c.title,28)).size(FONT_SMALL).color(pal_muted()))
-                .push(text_btn("Редактировать",Message::OpenCardEdit));
-            if c.card_type=="choice" {detail=detail.push(text_btn("Создать ветки",Message::Tool(Tool::ChoiceBranches)));}
-        } else if let Some(id)=self.selected_edge {
-            detail=detail.push(text("Переход").size(FONT_SMALL).color(pal_muted()))
-                .push(text_btn("Подпись",Message::BoardEdgeLabelOpen(id))).push(text_btn("Удалить связь",Message::DeleteSelectedEdge));
-        } else if valid {
-            detail=detail.push(text("Тяните за порт, чтобы соединить карточки").size(FONT_SMALL).color(pal_muted()));
+        }).placeholder("Отдельная карточка…").width(Length::Fixed(170.)).padding([5,8]).style(combo_style).menu_style(combo_menu_style);
+        let mut tools = row![
+            text_btn("Проверить связи",Message::Tool(Tool::FlowValidate)),
+            text_btn("Вся доска",Message::BoardFit),
+            text_btn("Связать существующие",Message::Tool(Tool::Link)).style(ui_btn_style(self.link_mode)),
+            add,
+            text_btn("Расставить узлы",Message::Tool(Tool::FlowLayout)),
+            board_tool_button(Tool::BoardZoomOut,false),
+            text_btn(format!("{}%",(self.board_zoom*100.).round() as i32),Message::Tool(Tool::BoardZoomReset)),
+            board_tool_button(Tool::BoardZoomIn,false),
+        ].spacing(5);
+        if self.selected.and_then(|id|self.graph_cards.iter().find(|c|c.id==id)).is_some_and(|c|c.card_type=="choice") {
+            tools = tools.push(text_btn("Создать сцены для указанных ответов",Message::Tool(Tool::ChoiceBranches)));
         }
-        if valid {
-            detail=detail.push(text_btn("Вся доска",Message::BoardFit)).push(board_tool_button(Tool::BoardZoomOut,false))
-                .push(text_btn(format!("{}%",(self.board_zoom*100.).round() as i32),Message::Tool(Tool::BoardZoomReset)))
-                .push(board_tool_button(Tool::BoardZoomIn,false));
-        }
-        column![tools,detail.wrap()].spacing(4).into()
+        column![bar,tools.wrap()].spacing(5).into()
     }
-    pub(super) fn board_body(&self)->Element<'_,Message> {
-        if let Some(preview)=&self.board_preview { return self.board_reader(preview); }
+    pub(super) fn board_body(&self) -> Element<'_,Message> {
+        if let Some(preview) = &self.board_preview { return self.board_reader(preview); }
         if self.graph_cards.is_empty() {
-            return container(column![text("Начните с первой сцены").size(23),text("Затем добавьте выбор или финал и соедините карточки.").size(FONT_UI).color(pal_muted()),
-                text_btn("Добавить сцену",Message::BoardAddCard("scene".into()))].spacing(12).align_x(iced::alignment::Horizontal::Center))
-                .padding(12).center_x(Length::Fill).center_y(Length::Fill).into();
+            return mouse_area(container(column![
+                text("Начните историю").size(26),
+                text("Создайте сцену, а потом продолжите её или добавьте выбор.").size(FONT_UI).color(pal_muted()),
+                text_btn("Создать первую сцену",Message::BoardQuickAdd { from: None, kind: "scene" }).style(ui_btn_style(true)),
+            ].spacing(12).align_x(iced::alignment::Horizontal::Center))
+                .padding(12).center_x(Length::Fill).center_y(Length::Fill))
+                .on_right_press(Message::CtxOpen(CtxMenu::BoardEmpty)).into();
         }
-        clipped_canvas(GraphCanvas {
+        let graph = clipped_canvas(GraphCanvas {
             viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
             pan_active:self.graph_pan_last.is_some(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,
             port_from:self.port_from.or(self.link_from),port_pointer:self.port_pointer,port_anchor:self.board_port_anchor,link_mode:self.link_mode,
             selected_edge:self.selected_edge, multi:&self.board_multi, band:self.board_band,
-        })
+        });
+        column![graph,hline(),self.board_context_actions()].height(Length::Fill).into()
     }
 
     fn board_reader<'a>(&'a self,preview:&'a BoardPreview)->Element<'a,Message> {
@@ -239,7 +236,7 @@ impl App {
             BoardPreview::Reading{session,route}=>{
                 let f=session.frame();
                 let recent=route.iter().rev().skip(1).take(3).collect::<Vec<_>>();
-                let history=recent.into_iter().rev().filter_map(|id|self.graph_cards.iter().find(|c|c.id==*id)).map(|c|clip_chars(&c.title,24)).collect::<Vec<_>>().join(" → ");
+                let history=recent.into_iter().rev().filter_map(|id|self.graph_cards.iter().find(|c|c.id==*id)).map(|c|clip_chars(&c.title,24)).collect::<Vec<_>>().join(" / ");
                 body=body.push(text(format!("ШАГ {:02}   ·   №{}",route.len(),f.card_id)).size(FONT_SMALL).color(pal_muted()));
                 if !history.is_empty() {body=body.push(text(format!("Пройдено: {history}")).size(FONT_SMALL).color(pal_muted()));}
                 body=body.push(text(f.title).size(24)).push(hline());

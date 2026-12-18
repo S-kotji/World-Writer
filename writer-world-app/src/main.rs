@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 mod settings;
 mod board_workspace;
+mod board_journey;
+use board_journey::BoardAuthor;
 mod clipped_canvas;
 use clipped_canvas::{clipped_canvas, clipped_frame};
 use board_workspace::{BoardPreview, board_port_at, board_target_at, link_candidate};
@@ -1182,6 +1184,16 @@ enum Message {
     GraphZoomAt { x: f32, y: f32, factor: f32 },
     GraphPortPress { id: i64, anchor: &'static str },
     BoardFit,
+    BoardMore,
+    BoardQuickAdd { from: Option<i64>, kind: &'static str },
+    BoardQuickSelect(i64),
+    BoardQuickRename(i64),
+    BoardQuickEditAnswer(i64),
+    BoardQuickTitle(String),
+    BoardQuickTitleDone,
+    BoardQuickAnswer(String),
+    BoardQuickSave,
+    BoardQuickCancel,
     BoardPlayOpen,
     BoardPlayStart(i64),
     BoardPlayChoice(i64),
@@ -1971,6 +1983,7 @@ struct App {
     map_image_sizes: HashMap<String, (u32, u32)>,
     graph_view: bool,
     board_preview: Option<BoardPreview>,
+    board_author: BoardAuthor,
     board_viewport: std::cell::Cell<Option<Size>>,
     board_port_anchor: Option<&'static str>,
     graph_cards: Vec<BoardCard>,
@@ -2098,7 +2111,7 @@ impl App {
             ..Default::default()
         });
         let world_gallery = initial_settings.world_gallery;
-        (App { board_preview: None, board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { board_preview: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2296,6 +2309,9 @@ impl App {
             self.status = "В режиме прохождения доска доступна только для чтения".into();
             return Task::none();
         }
+        if self.graph_view && board_journey::leaves_inline_edit(&message) && !self.persist_board_quick() {
+            return Task::none();
+        }
         // Не сериализуем документ на каждом кадре/движении мыши: снимки нужны только
         // для сообщений, которые действительно могут изменить соответствующий редактор.
         let track_editor = matches!(&message,
@@ -2345,6 +2361,11 @@ impl App {
                 } else if self.main_window_id == Some(window_id) {
                     let map_search = self.map_view && (modifiers.command() || modifiers.control()) && !modifiers.alt()
                         && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
+                    if self.graph_view && self.quick_edit_open() && key == Key::Named(Named::Tab)
+                        && !modifiers.command() && !modifiers.control() && !modifiers.alt()
+                    {
+                        return board_journey::quick_tab(modifiers.shift());
+                    }
                     let opening_search = self.project.is_some() && !self.page_search_open
                         && (modifiers.command() || modifiers.control()) && !modifiers.alt()
                         && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
@@ -2385,6 +2406,18 @@ impl App {
                 self.graph_offset = offset;
             }
             Message::BoardFit => self.fit_board(),
+            Message::BoardMore => self.board_author.more = !self.board_author.more,
+            Message::BoardQuickAdd { from, kind } => clip_task = self.create_story_step(from, kind),
+            Message::BoardQuickSelect(id) => {
+                if self.persist_board_quick() { self.select_story_card(id, true); }
+            }
+            Message::BoardQuickRename(id) => clip_task = self.edit_story_title(id),
+            Message::BoardQuickEditAnswer(id) => clip_task = self.edit_story_answer(id),
+            Message::BoardQuickTitle(value) => self.change_quick_title(value),
+            Message::BoardQuickTitleDone => clip_task = self.finish_story_title(),
+            Message::BoardQuickAnswer(value) => self.change_quick_answer(value),
+            Message::BoardQuickSave => { let _ = self.persist_board_quick(); }
+            Message::BoardQuickCancel => self.cancel_board_quick(),
             Message::BoardPlayOpen => self.open_board_preview(),
             Message::BoardPlayStart(id) => self.start_board_preview(id),
             Message::BoardPlayChoice(id) => self.board_preview_step(id),
@@ -3297,6 +3330,7 @@ impl App {
             Tool::Save => { let _ = self.save_all_now(); },
             Tool::Graph => {
                 self.board_preview = None;
+                self.board_author.more = false;
                 self.cancel_board_link();
                 self.graph_view = !self.graph_view;
                 if self.graph_view {
@@ -3318,6 +3352,7 @@ impl App {
             Tool::DeleteNode => self.delete_selected(),
             Tool::MapView => {
                 self.board_preview = None;
+                self.board_author.more = false;
                 self.cancel_board_link();
                 self.map_view = !self.map_view;
                 if self.map_view {
@@ -3510,6 +3545,12 @@ impl App {
 
         if self.flow_report.is_some() {
             if key == Key::Named(Named::Escape) { self.flow_report = None; }
+            return;
+        }
+
+        if self.graph_view && self.quick_edit_open() {
+            if key == Key::Named(Named::Escape) { self.cancel_board_quick(); }
+            else if ctrl && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("s")) { let _ = self.save_all_now(); }
             return;
         }
 
@@ -3855,6 +3896,7 @@ impl App {
     /// Сохраняет все активные редакторы перед ручной командой, сменой проекта или закрытием.
     fn save_all_now(&mut self) -> bool {
         let mut errors = Vec::new();
+        if self.quick_edit_open() && !self.persist_board_quick() { return false; }
         if self.map_studio.save_error.is_some() { self.save_map(); }
         if let Some(error) = &self.map_studio.save_error { errors.push(format!("Карта не сохранена: {error}")); }
         if self.project.is_some() && !self.save_project() { errors.push(self.status.clone()); }
@@ -4025,10 +4067,12 @@ impl App {
         let extra_text = if card.extra_json.is_empty() { "{}" } else { card.extra_json.as_str() };
         let extra: serde_json::Value = serde_json::from_str(extra_text).unwrap_or(serde_json::Value::Null);
         let options = extra.get("choice_options").cloned().unwrap_or(serde_json::Value::Null);
-        let outgoing: Vec<BoardConnection> = self.graph_edges.iter().filter(|e| e.source_card_id == id).cloned().collect();
+        let outgoing: Vec<BoardConnection> = self.story_outgoing(id).cloned().collect();
         let missing = missing_choice_options(&options, &outgoing);
         if missing.is_empty() {
-            self.status = "У каждого варианта выбора уже есть ветка".to_string();
+            self.status = if writer_world_core::story_graph::normalize_choice_options(&options).is_empty() {
+                "Сначала укажите ответы в свойствах выбора или добавьте ветку под доской"
+            } else { "У каждого указанного ответа уже есть ветка" }.into();
             return;
         }
         let Some(project) = &self.project else {
@@ -5981,6 +6025,8 @@ impl App {
     }
 
     fn show_tab(&mut self, kind: TabKind) {
+        if self.quick_edit_open() && !self.persist_board_quick() { return; }
+        self.board_author.more = false;
         self.board_preview = None;
         self.cancel_board_link();
         match kind {
@@ -6005,7 +6051,7 @@ impl App {
     fn menu_bar(&self) -> Element<'_, Message> {
         let menu_item = |label: &'static str, menu: Menu| {
             mouse_area(
-                button(text(label).size(FONT_UI))
+                button(text(label).size(FONT_UI).wrapping(iced::widget::text::Wrapping::None))
                     .width(Length::Fixed(Self::menu_button_w(label)))
                     .padding([4, 10])
                     .style(flat_button_style(self.menu_open == Some(menu)))
@@ -6468,7 +6514,9 @@ impl App {
 
     /// Ширина кнопки в строке меню; по ней же считается положение выпадающего списка.
     fn menu_button_w(label: &str) -> f32 {
-        (Self::ui_text_w(label, FONT_UI) + 20.0).ceil()
+        // The narrow estimate used elsewhere can undercount the Cyrillic fallback font.
+        // Include room for that font and both 10 px button paddings.
+        (label.chars().count() as f32 * FONT_UI * 0.75 + 20.0).ceil()
     }
 
     fn menu_x(menu: Menu) -> f32 {
@@ -7589,7 +7637,7 @@ impl App {
                 .on_input(Message::CardEditTitle)
                 .width(Length::Fill),
             text_editor(&edit.content)
-                .height(Length::Fixed(110.0))
+                .height(Length::Fixed(76.0))
                 .on_action(Message::CardEditAction),
         ]
         .spacing(8);
@@ -7630,16 +7678,14 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
-        body = body.push(
-            row![
-                text_btn("+ Поле", Message::CustomFieldAdd),
-                horizontal_space(),
-                text_btn("Закрыть", Message::CardEditCancel),
-                text_btn("Сохранить", Message::CardEditSave),
-            ]
-            .spacing(4),
-        );
-        container(scrollable(body).height(Length::Fixed(440.0)))
+        let actions = row![
+            text_btn("+ Поле", Message::CustomFieldAdd),
+            horizontal_space(),
+            text_btn("Закрыть", Message::CardEditCancel),
+            text_btn("Сохранить", Message::CardEditSave).style(ui_btn_style(true)),
+        ].spacing(4);
+        let details_height = (self.window_h * 0.27).clamp(112.0, 265.0);
+        container(column![scrollable(body).height(Length::Fixed(details_height)),actions].spacing(6))
             .padding(10)
             .width(Length::Fill)
             .style(|_theme| container::Style {
@@ -7787,8 +7833,7 @@ impl App {
             .push(tool_button("", Tool::New))
             .push(tool_button("", Tool::Open))
             .push(tool_button("", Tool::Save));
-        // Панель доски — как в Python ToolPanel: выбор, карточка | масштаб.
-        // Остальные сюжетные действия — в контекстном меню пустого места доски.
+        // The story stays on the canvas; the tools are a secondary layer.
         let board_row = self.board_tools();
         // У каждой вкладки своя панель. Сохранение и открытие — только в меню «Файл», как в Python.
         let tab_rows: Element<'_, Message> = match self.active_tab() {
@@ -7797,6 +7842,9 @@ impl App {
             TabKind::Board => column![board_row, self.card_edit_panel(), self.edge_label_panel(), self.dialogue_import_panel(), self.variables_panel()].into(),
             TabKind::Map => self.map_tools(),
         };
+        if self.graph_view && self.graph_cards.is_empty() && !self.vars_open && !self.dialogue_import_open {
+            return horizontal_space().height(Length::Fixed(0.)).into();
+        }
         let tool_container = container(tab_rows)
             .width(Length::Fill)
             .padding(6)
@@ -9361,7 +9409,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 content: badge,
                 position: Point::new(origin.x + 24.0 * z, origin.y + 9.5 * z),
                 color: pal_text(),
-                size: iced::Pixels(11.0 * z),
+                size: iced::Pixels((11.0 * z).max(10.0)),
                 font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
                 ..canvas::Text::default()
             });
@@ -9372,7 +9420,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 content: clip_chars(&card.title, title_chars),
                 position: Point::new(origin.x + 10.0 * z, origin.y + (CARD_HEADER + 9.0) * z),
                 color: pal_text(),
-                size: iced::Pixels(14.0 * z),
+                size: iced::Pixels((14.0 * z).max(11.0)),
                 font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
                 ..canvas::Text::default()
             });
