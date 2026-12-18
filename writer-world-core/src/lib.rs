@@ -14,6 +14,7 @@ pub mod map_model;
 pub mod models;
 pub mod storage;
 pub mod story_graph;
+pub mod story_play;
 
 pub use error::{Error, Result};
 pub use storage::ProjectDatabase;

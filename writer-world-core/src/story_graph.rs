@@ -489,6 +489,16 @@ pub fn validate_story_flow(
     }
 
     let mut findings: Vec<Finding> = Vec::new();
+    // Existing atlas references are not story branches. Truly missing endpoints
+    // should not disappear silently when the playable subgraph is filtered.
+    let all_ids: HashSet<_> = cards.iter().map(|card| card.id).collect();
+    for edge in connections {
+        if (flow_ids.contains(&edge.source_card_id) && !all_ids.contains(&edge.target_card_id))
+            || (flow_ids.contains(&edge.target_card_id) && !all_ids.contains(&edge.source_card_id))
+        {
+            findings.push(finding(Level::Warning, format!("Связь #{} ссылается на отсутствующую карточку (#{} → #{}).", edge.id, edge.source_card_id, edge.target_card_id)));
+        }
+    }
     let roots: Vec<i64> = flow
         .iter()
         .map(|c| c.id)
@@ -518,9 +528,13 @@ pub fn validate_story_flow(
             }
             let options_value = extra.get("choice_options").cloned().unwrap_or(Value::Null);
             let options = normalize_choice_options(&options_value);
-            if options.len() < 2 {
+            let labels: HashSet<_> = node_edges.iter().map(|edge| edge.label.trim().to_lowercase()).filter(|label| !label.is_empty()).collect();
+            // The original board also allows authors to label connections by hand.
+            // Those are real choices even if choice_options was never populated.
+            if options.len() < 2 && labels.len() < 2 {
                 findings.push(finding(Level::Warning, format!("«{title}»: добавьте минимум два разных варианта ответа.")));
-            } else {
+            }
+            if !options.is_empty() {
                 let owned_edges: Vec<BoardConnection> = node_edges.iter().map(|e| (*e).clone()).collect();
                 let missing = missing_choice_options(&options_value, &owned_edges);
                 if !missing.is_empty() {
@@ -617,8 +631,8 @@ pub fn validate_story_flow(
             "В списке переменных есть имена, отличающиеся только регистром. Переименуйте дубликаты.".to_string(),
         ));
     }
-    const RESERVED: [&str; 12] = [
-        "true", "false", "and", "or", "not", "равно", "больше", "меньше", "да", "нет", "истина", "ложь",
+    const RESERVED: [&str; 15] = [
+        "true", "false", "and", "or", "not", "равно", "больше", "меньше", "да", "нет", "истина", "ложь", "и", "или", "не",
     ];
     for card in &flow {
         let node_type = card.card_type.as_str();

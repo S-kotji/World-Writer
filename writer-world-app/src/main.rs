@@ -8,6 +8,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 mod settings;
+mod board_workspace;
+mod clipped_canvas;
+use clipped_canvas::{clipped_canvas, clipped_frame};
+use board_workspace::{BoardPreview, board_port_at, board_target_at, link_candidate};
+mod map_workspace;
+use map_workspace::{MapRemoval, MapStudio};
 
 use settings::Settings;
 use iced::event::{self, Event};
@@ -1145,6 +1151,7 @@ struct CardEdit {
     id: i64,
     title: String,
     content: text_editor::Content,
+    choice_lines: Option<text_editor::Content>,
     /// Поля по спецификации типа: ключ, подпись, значение.
     fields: Vec<(String, String, String)>,
     /// Пользовательские поля: подпись и значение.
@@ -1173,7 +1180,15 @@ enum Message {
     GraphPanMove { x: f32, y: f32 },
     GraphPanEnd,
     GraphZoomAt { x: f32, y: f32, factor: f32 },
-    GraphPortPress { id: i64 },
+    GraphPortPress { id: i64, anchor: &'static str },
+    BoardFit,
+    BoardPlayOpen,
+    BoardPlayStart(i64),
+    BoardPlayChoice(i64),
+    BoardPlayBack,
+    BoardPlayRestart,
+    BoardPlayExit,
+    BoardChoiceLines(text_editor::Action),
     GraphBandStart { x: f32, y: f32 },
     ModifiersChanged(iced::window::Id, iced::keyboard::Modifiers),
     PointerMoved { window_id: iced::window::Id, x: f32, y: f32 },
@@ -1230,6 +1245,11 @@ enum Message {
     MapPan { dx: f32, dy: f32 },
     MapZoomAt { x: f32, y: f32, factor: f32 },
     MapFitAll,
+    MapFoldInspector,
+    MapToggleDetails,
+    MapRemovalConfirm,
+    MapReload,
+    MapTrySave,
     AutosaveTick(Instant),
     MapDrawStart { x: f64, y: f64 },
     MapDrawMove { x: f64, y: f64 },
@@ -1943,12 +1963,16 @@ struct App {
     map_marker_color_input: String,
     map_link_mode: bool,
     map_link_from: Option<String>,
+    map_studio: MapStudio,
     map_drawing_mode: bool,
     map_drawing_points: Vec<(f64, f64)>,
     map_rename_text: String,
     map_image_handles: HashMap<String, ImageHandle>,
     map_image_sizes: HashMap<String, (u32, u32)>,
     graph_view: bool,
+    board_preview: Option<BoardPreview>,
+    board_viewport: std::cell::Cell<Option<Size>>,
+    board_port_anchor: Option<&'static str>,
     graph_cards: Vec<BoardCard>,
     graph_edges: Vec<BoardConnection>,
     graph_image_handles: HashMap<i64, (ImageHandle, (u32, u32))>,
@@ -2074,7 +2098,7 @@ impl App {
             ..Default::default()
         });
         let world_gallery = initial_settings.world_gallery;
-        (App { editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: false, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { board_preview: None, board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2268,6 +2292,10 @@ impl App {
     }
 
     fn update_message(&mut self, message: Message) -> Task<Message> {
+        if self.board_preview.is_some() && self.active_tab() == TabKind::Board && board_workspace::is_edit(&message) {
+            self.status = "В режиме прохождения доска доступна только для чтения".into();
+            return Task::none();
+        }
         // Не сериализуем документ на каждом кадре/движении мыши: снимки нужны только
         // для сообщений, которые действительно могут изменить соответствующий редактор.
         let track_editor = matches!(&message,
@@ -2288,7 +2316,7 @@ impl App {
         let track_object = matches!(&message, Message::ObjectNameInput(_) | Message::ObjectShortInput(_) | Message::ObjectDescInput(_) | Message::ObjectExtraEdit(_) | Message::ObjectTypedFieldInput { .. });
         let object_context_before = track_object.then(|| (self.project.as_ref().map(|p| p.db.path().to_path_buf()), self.selected_object));
         let object_values_before = track_object.then(|| (self.object_name.clone(), self.object_short.clone(), self.object_desc.clone()));
-        let track_card = matches!(&message, Message::CardEditTitle(_) | Message::CardEditAction(_) |
+        let track_card = matches!(&message, Message::CardEditTitle(_) | Message::CardEditAction(_) | Message::BoardChoiceLines(_) |
             Message::CardFieldInput { .. } | Message::CustomFieldAdd | Message::CustomFieldLabel { .. } |
             Message::CustomFieldValue { .. } | Message::CustomFieldRemove(_));
         let card_before = track_card.then(|| self.card_edit_fingerprint()).flatten();
@@ -2315,6 +2343,8 @@ impl App {
                 if self.rename_target.is_some() {
                     if key == Key::Named(Named::Escape) { self.rename_target = None; }
                 } else if self.main_window_id == Some(window_id) {
+                    let map_search = self.map_view && (modifiers.command() || modifiers.control()) && !modifiers.alt()
+                        && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
                     let opening_search = self.project.is_some() && !self.page_search_open
                         && (modifiers.command() || modifiers.control()) && !modifiers.alt()
                         && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
@@ -2322,7 +2352,8 @@ impl App {
                         Some(task) => clip_task = task,
                         None => self.on_key(key, modifiers, text),
                     }
-                    if opening_search && self.page_search_open {
+                    if map_search && self.browser_open { clip_task = text_input::focus(text_input::Id::new("map-search")); }
+                    if opening_search && self.page_search_open && !self.map_view {
                         self.show_pages = true;
                         clip_task = text_input::focus(text_input::Id::new("page-search"));
                     }
@@ -2333,6 +2364,7 @@ impl App {
             Message::GraphMove { x, y } => self.drag_move(x, y),
             Message::GraphRelease => {
                 self.port_from = None;
+                self.board_port_anchor = None;
                 self.port_pointer = None;
                 self.board_band = None;
                 self.drag_release();
@@ -2352,7 +2384,21 @@ impl App {
                 self.board_zoom = zoom;
                 self.graph_offset = offset;
             }
-            Message::GraphPortPress { id } => {
+            Message::BoardFit => self.fit_board(),
+            Message::BoardPlayOpen => self.open_board_preview(),
+            Message::BoardPlayStart(id) => self.start_board_preview(id),
+            Message::BoardPlayChoice(id) => self.board_preview_step(id),
+            Message::BoardPlayBack => self.board_preview_back(),
+            Message::BoardPlayRestart => self.board_preview_restart(),
+            Message::BoardPlayExit => { self.board_preview = None; self.status = "Редактирование доски".into(); }
+            Message::BoardChoiceLines(action) => {
+                if let Some(lines) = self.card_edit.as_mut().and_then(|edit| edit.choice_lines.as_mut()) { lines.perform(action); }
+            }
+            Message::GraphPortPress { id, anchor } => {
+                self.board_port_anchor = Some(anchor);
+                self.selected_edge = None;
+                self.board_multi.clear();
+                self.board_multi.insert(id);
                 self.selected = Some(id);
                 self.port_from = Some(id);
                 self.port_pointer = None;
@@ -2458,9 +2504,7 @@ impl App {
             Message::MapContextStartLink(id) => {
                 self.ctx = None;
                 self.map_context_select(id.clone());
-                self.map_link_mode = true;
-                self.map_link_from = Some(id);
-                self.status = "Выберите вторую метку для создания связи".to_string();
+                self.start_map_route(Some(id));
             }
             Message::MapContextSelectAndImage(id) => {
                 self.ctx = None;
@@ -2479,13 +2523,11 @@ impl App {
             }
             Message::MapContextDeleteMarker(id) => {
                 self.ctx = None;
-                self.map_context_select(id);
-                self.delete_marker();
+                self.propose_map_removal(MapRemoval::Markers(vec![id]));
             }
             Message::MapContextDeleteConnection(id) => {
                 self.ctx = None;
-                self.map_context_select_connection(id);
-                self.delete_selected_map_connection();
+                self.propose_map_removal(MapRemoval::Route(id));
             }
             Message::MapContextUnlinkWorldObject(id) => {
                 self.ctx = None;
@@ -2501,15 +2543,13 @@ impl App {
             Message::MapConnectionColorApply => self.apply_selected_map_connection_color(),
             Message::MapConnectionColorPreset(color) => { self.map_connection_color_input = color; self.apply_selected_map_connection_color(); },
             Message::MapConnectionColorReset => self.reset_selected_map_connection_color(),
-            Message::MapConnectionDelete => self.delete_selected_map_connection(),
+            Message::MapConnectionDelete => { if let Some(id) = self.map_connection_selected.clone() { self.propose_map_removal(MapRemoval::Route(id)); } },
             Message::MapOpenWorldObject(id) => { self.ctx = None; self.open_world_object_from_map(id); },
             Message::MapAddMarkerAt { x, y } => { self.ctx = None; self.add_marker_at(x, y); },
             Message::MapClusterPress { ids } => self.map_cluster_press(ids),
             Message::MapDeleteGroup(ids) => {
                 self.ctx = None;
-                self.map_selected = None;
-                self.map_multi = ids.into_iter().collect();
-                self.delete_map_selection();
+                self.propose_map_removal(MapRemoval::Markers(ids));
             }
             Message::MapMove { x, y } => self.map_move(x, y),
             Message::MapRelease => self.map_release(),
@@ -2518,6 +2558,11 @@ impl App {
                 let (zoom, offset) = map_zoom_at(self.map_zoom, self.map_offset, (x, y), factor);
                 self.map_zoom = zoom; self.map_offset = offset;
             },
+            Message::MapFoldInspector => { self.map_studio.folded = !self.map_studio.folded; if self.map_studio.folded { self.browser_open = false; } },
+            Message::MapToggleDetails => self.map_studio.details = !self.map_studio.details,
+            Message::MapReload => self.load_map(),
+            Message::MapTrySave => self.save_map(),
+            Message::MapRemovalConfirm => self.apply_map_removal(),
             Message::MapFitAll => { self.ctx = None; self.fit_map_content(); },
             Message::MapDrawStart { x, y } => { self.map_drawing_points.clear(); self.map_drawing_points.push((x, y)); },
             Message::MapDrawMove { x, y } => {
@@ -2535,7 +2580,7 @@ impl App {
             Message::MapMarkerColorReset => self.reset_selected_marker_color(),
             Message::MapSetKind(kind) => self.set_selected_marker_kind(&kind),
             Message::MapChooseBackground => self.choose_map_background(),
-            Message::MapClearBackground => self.clear_map_background(),
+            Message::MapClearBackground => self.propose_map_removal(MapRemoval::Background),
             Message::MapChooseMarkerImage => self.choose_selected_marker_image(),
             Message::MapClearMarkerImage => self.clear_selected_marker_image(),
             Message::SelectPage(id) => self.select_page(id),
@@ -2997,36 +3042,19 @@ impl App {
             }
             Message::MarkerBrowserToggle => {
                 self.browser_open = !self.browser_open;
+                self.map_studio.folded = false;
                 if !self.browser_open { self.map_marker_search.clear(); }
+                else { clip_task = text_input::focus(text_input::Id::new("map-search")); }
             }
             Message::MapMarkerSearchInput(value) => self.map_marker_search = value,
             Message::MapMarkerSearchClear => self.map_marker_search.clear(),
             Message::ToggleMapLabels => self.map_labels_visible = !self.map_labels_visible,
             Message::MarkerPick(id) => {
-                if let Some(marker) = self.map.marker(&id) {
-                    let title = marker.title.clone();
-                    self.map_selected = Some(id.clone());
-                    self.map_connection_selected = None;
-                    self.map_connection_title.clear();
-                    self.map_connection_color_input.clear();
-                    self.map_connection_source.clear();
-                    self.map_connection_target.clear();
-                    self.map_connection_world_object.clear();
-                    self.map_link_mode = false;
-                    self.map_link_from = None;
-                    self.map_multi.clear();
-                    self.map_multi.insert(id.clone());
-                    self.map_rename_text = title.clone();
-                    self.map_marker_color_input = marker.color.clone();
-                    // Центрируем выбранную метку в рабочей области карты.
-                    // Смещение применяется только при отображении и не записывается в проект.
-                    let viewport_x = ((self.window_w - self.pages_w - self.world_w).max(320.0)) * 0.5;
-                    let viewport_y = 300.0;
-                    self.map_offset = (
-                        viewport_x - marker.x as f32 * self.map_zoom,
-                        viewport_y - marker.y as f32 * self.map_zoom,
-                    );
-                    self.status = format!("Переход к метке: {title}");
+                if self.map_link_mode {
+                    self.select_map_route_end(id);
+                } else {
+                    self.map_context_select(id);
+                    self.recenter_selected_map_marker();
                 }
             }
             Message::VarNameInput(value) => self.var_name = value,
@@ -3268,6 +3296,8 @@ impl App {
             Tool::Open => self.open_project(),
             Tool::Save => { let _ = self.save_all_now(); },
             Tool::Graph => {
+                self.board_preview = None;
+                self.cancel_board_link();
                 self.graph_view = !self.graph_view;
                 if self.graph_view {
                     self.map_view = false;
@@ -3276,34 +3306,31 @@ impl App {
             }
             Tool::AddNode => self.add_node(),
             Tool::BoardSelect => {
-                self.link_mode = false;
-                self.link_from = None;
+                self.cancel_board_link();
                 self.status = "Режим выбора и перемещения карточек".to_string();
             }
             Tool::Link => {
-                self.link_mode = !self.link_mode;
-                self.link_from = None;
-                self.status = if self.link_mode {
-                    "Режим связи: выберите первый узел".to_string()
-                } else {
-                    "Режим связи выключен".to_string()
-                };
+                let active = !self.link_mode;
+                self.cancel_board_link();
+                self.link_mode = active;
+                self.status = if active { "Укажите исходную карточку" } else { "Создание связи отменено" }.into();
             }
             Tool::DeleteNode => self.delete_selected(),
             Tool::MapView => {
+                self.board_preview = None;
+                self.cancel_board_link();
                 self.map_view = !self.map_view;
                 if self.map_view {
                     self.graph_view = false;
                     self.load_map();
                 }
             }
-            Tool::AddMarker => self.add_marker(),
-            Tool::MapSelect => {
-                self.map_drawing_mode = false;
-                self.map_link_mode = false;
-                self.map_link_from = None;
-                self.status = "Режим выбора и перемещения меток".to_string();
+            Tool::AddMarker => {
+                self.cancel_map_tool();
+                self.map_studio.placing = true;
+                self.status = "Укажите точку для нового места. Esc — отменить.".into();
             }
+            Tool::MapSelect => { self.cancel_map_tool(); self.status = "Обзор карты".into(); }
             Tool::NewPage => self.new_page(),
             Tool::Editor => self.show_tab(TabKind::Editor),
             Tool::TableAddRow => {
@@ -3329,6 +3356,7 @@ impl App {
             Tool::CloseProject => {
                 if !self.save_all_now() { return; }
                 self.card_edit = None;
+                self.board_preview = None;
                 self.project = None;
                 self.rename_target = None;
                 self.pages.clear();
@@ -3382,16 +3410,16 @@ impl App {
             Tool::BoardZoomIn => self.board_zoom = (self.board_zoom * 1.25).min(3.0),
             Tool::BoardZoomOut => self.board_zoom = (self.board_zoom / 1.25).max(0.3),
             Tool::BoardZoomReset => self.board_zoom = 1.0,
-            Tool::MapZoomIn => { self.map_zoom = (self.map_zoom * 1.25).min(3.0); self.recenter_selected_map_marker(); },
-            Tool::MapZoomOut => { self.map_zoom = (self.map_zoom / 1.25).max(0.3); self.recenter_selected_map_marker(); },
-            Tool::MapZoomReset => { self.map_zoom = 1.0; self.recenter_selected_map_marker(); },
+            Tool::MapZoomIn | Tool::MapZoomOut | Tool::MapZoomReset => {
+                let viewport = self.map_viewport_size();
+                let factor = match tool { Tool::MapZoomIn => 1.25, Tool::MapZoomOut => 0.8, _ => 1.0 / self.map_zoom };
+                (self.map_zoom,self.map_offset) = map_zoom_at(self.map_zoom, self.map_offset, (viewport.width / 2., viewport.height / 2.), factor);
+            }
             Tool::MapDraw => {
-                self.map_drawing_mode = !self.map_drawing_mode;
-                self.map_link_mode = false;
-                self.map_link_from = None;
-                self.map_drawing_points.clear();
-                self.status = if self.map_drawing_mode { "Режим рисования: красный маркер" } else { "Режим рисования выключен" }.to_string();
-            },
+                let enable = !self.map_drawing_mode;
+                self.cancel_map_tool();
+                self.map_drawing_mode = enable;
+            }
             Tool::MapUndoDrawing => {
                 if self.map.remove_last_drawing() {
                     self.save_map();
@@ -3400,12 +3428,7 @@ impl App {
                     self.status = "На карте нет штрихов для отмены".to_string();
                 }
             },
-            Tool::MapClearDrawings => {
-                self.map.clear_drawings();
-                self.map_drawing_points.clear();
-                self.save_map();
-                self.status = "Рисунки на карте удалены".to_string();
-            },
+            Tool::MapClearDrawings => self.propose_map_removal(MapRemoval::Drawings),
             Tool::FlowValidate => self.open_flow_report(),
             Tool::FlowLayout => self.flow_layout(),
             Tool::ChoiceBranches => self.choice_branches(),
@@ -3417,17 +3440,14 @@ impl App {
             Tool::About => {
                 self.status = "Writer World: версия на Rust, перенос в разработке".to_string();
             }
-            Tool::DeleteMarker => self.delete_marker(),
+            Tool::DeleteMarker => { if let Some(id) = self.map_selected.clone() { self.propose_map_removal(MapRemoval::Markers(vec![id])); } }
             Tool::MapLink => {
-                self.map_drawing_mode = false;
-                self.map_drawing_points.clear();
-                self.map_link_mode = !self.map_link_mode;
-                self.map_link_from = None;
-                self.status = if self.map_link_mode {
-                    "Режим связи меток: выберите первую метку".to_string()
+                if self.map_link_mode {
+                    self.cancel_map_tool();
+                    self.status = "Создание маршрута отменено".into();
                 } else {
-                    "Режим связи меток выключен".to_string()
-                };
+                    self.start_map_route(None);
+                }
             }
             Tool::Image => {
                 if let Some(path) = self.ask_image(Message::Tool(Tool::Image))
@@ -3488,12 +3508,36 @@ impl App {
         let shift = modifiers.shift();
         let ctrl = modifiers.command() || modifiers.control();
 
+        if self.flow_report.is_some() {
+            if key == Key::Named(Named::Escape) { self.flow_report = None; }
+            return;
+        }
+
+        if self.active_tab() == TabKind::Board && self.board_preview.is_some() {
+            if key == Key::Named(Named::Escape) { self.board_preview = None; }
+            return;
+        }
+        if self.active_tab() == TabKind::Board && key == Key::Named(Named::Escape) && (self.link_mode || self.port_from.is_some()) {
+            self.cancel_board_link();
+            self.status = "Создание связи отменено".into();
+            return;
+        }
         if matches!(key, Key::Named(Named::Escape)) && (self.ctx.is_some() || self.menu_open.is_some()) {
             self.ctx = None;
             self.menu_open = None;
             return;
         }
 
+        if self.map_view && matches!(key, Key::Named(Named::Escape)) {
+            let status = if self.map_studio.confirm.is_some() { Some("Удаление отменено") }
+                else if self.map_link_mode { Some("Создание маршрута отменено") }
+                else if self.map_studio.placing { Some("Добавление места отменено") }
+                else if self.map_drawing_mode { Some("Рисование выключено") }
+                else { None };
+            self.cancel_map_tool();
+            if let Some(status) = status { self.status = status.into(); }
+            return;
+        }
         // Delete на доске и карте удаляет выделенное; в редакторе его обрабатывает текст.
         if matches!(key, Key::Named(Named::Delete)) {
             match self.active_tab() {
@@ -3501,8 +3545,14 @@ impl App {
                     self.delete_board_selection();
                     return;
                 }
+                TabKind::Map if self.map_connection_selected.is_some() => {
+                    self.propose_map_removal(MapRemoval::Route(self.map_connection_selected.clone().unwrap()));
+                    return;
+                }
                 TabKind::Map if !self.map_multi.is_empty() || self.map_selected.is_some() => {
-                    self.delete_map_selection();
+                    let mut ids = self.map_multi.clone();
+                    ids.extend(self.map_selected.iter().cloned());
+                    self.propose_map_removal(MapRemoval::Markers(ids.into_iter().collect()));
                     return;
                 }
                 _ => {}
@@ -3518,6 +3568,7 @@ impl App {
                     "n" if self.project.is_some() && !shift => { self.tree_create(false); true }
                     "n" => { self.new_project(); true }
                     "o" => { self.open_project(); true }
+                    "f" if self.project.is_some() && self.map_view => { self.browser_open = true; self.map_studio.folded = false; true }
                     "f" if self.project.is_some() => { self.toggle_page_search(); true }
                     "q" => { self.apply_tool(Tool::Quit); true }
                     _ => false,
@@ -3698,6 +3749,7 @@ impl App {
         self.editor = Editor::new(Document::from_html(&page.content));
         self.editor_dirty_since = None;
         self.status = format!("Открыто: {}", page.title);
+        self.board_preview = None;
         self.project = Some(OpenProject { db, page_id: page.id });
         self.activate_project_page(page.id);
         self.image_handles = self.collect_handles();
@@ -3761,6 +3813,7 @@ impl App {
         self.editor_dirty_since = None;
         self.image_handles = self.collect_handles();
         self.status = format!("Создан проект: {}", path.display());
+        self.board_preview = None;
         self.project = Some(OpenProject { db, page_id });
         self.activate_project_page(page_id);
         self.card_edit = None;
@@ -3802,6 +3855,8 @@ impl App {
     /// Сохраняет все активные редакторы перед ручной командой, сменой проекта или закрытием.
     fn save_all_now(&mut self) -> bool {
         let mut errors = Vec::new();
+        if self.map_studio.save_error.is_some() { self.save_map(); }
+        if let Some(error) = &self.map_studio.save_error { errors.push(format!("Карта не сохранена: {error}")); }
         if self.project.is_some() && !self.save_project() { errors.push(self.status.clone()); }
         if self.object_dirty_since.is_some() && !self.save_world_object_now(false) { errors.push(self.status.clone()); }
         if self.card_edit.is_some() && !self.persist_card_edit(false) { errors.push(self.status.clone()); }
@@ -3888,7 +3943,7 @@ impl App {
     }
 
     fn card_edit_fingerprint(&self) -> Option<String> {
-        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, edit.content.text(), edit.fields, edit.custom))
+        self.card_edit.as_ref().map(|edit| format!("{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}", edit.title, edit.content.text(), (&edit.fields, edit.choice_lines.as_ref().map(|v| v.text())), edit.custom))
     }
 
     /// Создаёт контейнер «Диалог» и последовательность узлов «Реплика» из вставленного сценария.
@@ -3954,6 +4009,8 @@ impl App {
     /// Читает доску проекта: узлы, связи и результат проверки схемы.
     /// Для выбранного узла «Выбор» создаёт сцену на каждый вариант без ветки и связывает её с подписью варианта.
     fn choice_branches(&mut self) {
+        if self.card_edit.is_some() && !self.persist_card_edit(true) { return; }
+
         let Some(id) = self.selected else {
             self.status = "Выберите узел «Выбор» на доске".to_string();
             return;
@@ -3980,29 +4037,28 @@ impl App {
         let Ok(Some(board)) = project.db.get_default_board() else {
             return;
         };
-        let mut created = 0usize;
-        for (index, option) in missing.iter().enumerate() {
-            let x = card.x + 420.0;
-            let y = card.y + index as f64 * 120.0;
-            match project.db.create_board_card(board.id, option, "scene", x, y) {
-                Ok(scene_id) => {
-                    let spec = ConnectionSpec {
-                        connection_type: "choice".to_string(),
-                        label: option.clone(),
-                        ..Default::default()
-                    };
-                    if project.db.create_board_connection(board.id, id, scene_id, &spec).is_ok() {
-                        created += 1;
-                    }
-                }
-                Err(e) => {
-                    self.status = format!("Не удалось создать сцену: {e}");
-                    break;
-                }
-            }
+        let x = card.x + card_size(&card).width as f64 + 70.;
+        let mut y = card.y;
+        let mut slots = Vec::new();
+        for _ in &missing {
+            // Reserve a vertical column beyond existing cards at this y (no overlap, even on repeated generation).
+            let slot = self.board_free_position((x,y));
+            slots.push(slot);
+            y += 266.;
         }
-        self.load_graph();
-        self.status = format!("Создано сцен по вариантам выбора: {created}");
+        let result = (|| -> Result<(), String> {
+            let tx = project.db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
+            for (option,(x,y)) in missing.iter().zip(slots) {
+                let scene = project.db.create_board_card(board.id,option,"scene",x,y).map_err(|e|e.to_string())?;
+                let spec = ConnectionSpec {connection_type:"choice".into(),label:option.clone(),..Default::default()};
+                project.db.create_board_connection(board.id,id,scene,&spec).map_err(|e|e.to_string())?;
+            }
+            tx.commit().map_err(|e|e.to_string())
+        })();
+        match result {
+            Ok(()) => { self.load_graph(); self.fit_board(); self.status = format!("Создано веток: {}",missing.len()); }
+            Err(e) => self.status = format!("Ветки не созданы: {e}"),
+        }
     }
 
     /// Расставляет сюжетные узлы слева направо по связям и сохраняет позиции (карточки атласа не трогаются).
@@ -4298,7 +4354,7 @@ impl App {
                 text("●").size(17).color(color),
                 Column::new().spacing(1).push(title).push(details),
                 horizontal_space(),
-                text(if selected { "Выбрана" } else { "Перейти" }).size(FONT_SMALL).color(pal_muted()),
+                text(if selected { "●" } else { "›" }).size(FONT_SMALL).color(pal_muted()),
             ].spacing(8).align_y(iced::alignment::Vertical::Center);
             list = list.push(
                 button(row_content)
@@ -4309,11 +4365,11 @@ impl App {
             );
         }
         if total_count == 0 {
-            list = list.push(panel_heading("Меток пока нет. Нажмите «Метка», чтобы добавить."));
+            list = list.push(panel_heading("Пока нет меток. Нажмите «+ Место» и укажите точку на карте."));
         } else if visible_count == 0 {
             list = list.push(panel_heading("По названию или типу ничего не найдено."));
         }
-        let search = text_input("Поиск по названию или типу…", &self.map_marker_search)
+        let search = text_input("Название или тип…", &self.map_marker_search).id(text_input::Id::new("map-search"))
             .padding([6.5, 8.0]).style(input_style)
             .on_input(Message::MapMarkerSearchInput);
         let mut search_row = Row::new().spacing(4).push(search.width(Length::Fill));
@@ -4321,7 +4377,7 @@ impl App {
             search_row = search_row.push(text_btn("Очистить", Message::MapMarkerSearchClear));
         }
         container(column![
-            text(format!("Браузер меток · {visible_count} из {total_count}")).size(FONT_SMALL).color(pal_muted()),
+            text(format!("Поиск мест · {visible_count} из {total_count}")).size(FONT_SMALL).color(pal_muted()),
             search_row,
             scrollable(list).height(Length::Fixed(220.0)),
         ].spacing(6).padding(6))
@@ -4351,9 +4407,8 @@ impl App {
         let variables = project.db.list_story_variables(board.id);
         match (cards, edges, variables) {
             (Ok(cards), Ok(edges), Ok(variables)) => {
-                let findings = validate_story_flow(&cards, &edges, &variables);
-                let first = findings.iter().map(|f| f.message.clone()).collect::<Vec<_>>().join(" · ");
-                self.status = format!("Граф: узлов {}, связей {}. {}", cards.len(), edges.len(), first);
+                self.status = format!("Доска · карточек: {} · связей: {}", cards.len(), edges.len());
+                self.variables = variables;
                 self.graph_image_handles = self.collect_graph_image_handles(&cards);
                 self.graph_cards = cards;
                 self.graph_edges = edges;
@@ -4446,8 +4501,8 @@ impl App {
         };
         let info = story_node_type(key);
         let title = info.map_or("Новая карточка", |info| info.title);
-        let offset = 60.0 + self.graph_cards.len() as f64 * 30.0;
-        match project.db.create_board_card(board.id, title, key, offset, offset) {
+        let (x, y) = self.board_free_position(self.board_view_origin());
+        match project.db.create_board_card(board.id, title, key, x, y) {
             Ok(id) => {
                 let patch = BoardCardPatch {
                     color: info.map(|info| info.color.to_string()),
@@ -4455,29 +4510,21 @@ impl App {
                 };
                 let _ = project.db.update_board_card(id, &patch);
                 self.load_graph();
+                self.selected = Some(id);
+                self.board_multi.clear();
+                self.board_multi.insert(id);
+                self.selected_edge = None;
+                self.focus_board_card(id);
+                self.status = format!("Добавлена карточка «{title}»");
             }
             Err(e) => self.status = format!("Не удалось добавить карточку: {e}"),
         }
     }
 
-    fn add_node(&mut self) {
-        let Some(project) = &self.project else {
-            self.status = "Сначала откройте или создайте проект".to_string();
-            return;
-        };
-        let Ok(Some(board)) = project.db.get_default_board() else {
-            self.status = "В проекте нет доски".to_string();
-            return;
-        };
-        let offset = 60.0 + self.graph_cards.len() as f64 * 30.0;
-        match project.db.create_board_card(board.id, "Новая сцена", "scene", offset, offset) {
-            Ok(_) => self.load_graph(),
-            Err(e) => self.status = format!("Не удалось добавить узел: {e}"),
-        }
-    }
+    fn add_node(&mut self) { self.add_card_of_type("scene"); }
 
     fn drag_move(&mut self, x: f32, y: f32) {
-        if self.port_from.is_some() {
+        if self.port_from.is_some() || (self.link_mode && self.link_from.is_some()) {
             self.port_pointer = Some((x, y));
             return;
         }
@@ -4537,6 +4584,7 @@ impl App {
         let values = card_field_values(&card.extra_json);
         let fields = story_field_specs(&card.card_type)
             .iter()
+            .filter(|(key, _)| *key != "choice_options")
             .map(|(key, label)| {
                 let value = values.get(*key).and_then(|v| v.as_str()).unwrap_or("").to_string();
                 (key.to_string(), label.to_string(), value)
@@ -4558,6 +4606,8 @@ impl App {
             id,
             title: card.title.clone(),
             content: text_editor::Content::with_text(&card.content),
+            choice_lines: (card.card_type == "choice").then(|| text_editor::Content::with_text(
+                &writer_world_core::story_graph::normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null)).join("\n"))),
             fields,
             custom,
         });
@@ -4579,6 +4629,12 @@ impl App {
         let Some(project) = &self.project else { return false; };
         let current = self.graph_cards.iter().find(|c| c.id == id).map(|c| c.extra_json.clone()).unwrap_or_default();
         let mut values = card_field_values(&current);
+        if let Some(lines) = &edit.choice_lines {
+            use writer_world_core::story_graph::normalize_choice_options;
+            let before = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
+            let after = normalize_choice_options(&Value::String(lines.text()));
+            if before != after { values.insert("choice_options".into(), json!(after)); }
+        }
         for (key, _label, value) in &fields {
             if value.trim().is_empty() { values.remove(key); }
             else { values.insert(key.clone(), serde_json::Value::String(value.trim().to_string())); }
@@ -4622,13 +4678,11 @@ impl App {
             return;
         };
         self.port_pointer = None;
-        let target = self.graph_cards.iter().rev()
-            .find(|c| node_contains(c, Point::new(x, y)))
-            .map(|c| c.id);
-        match target {
-            Some(id) if id == source => self.status = "Нельзя соединить карточку с самой собой".to_string(),
-            Some(id) => self.create_link(source, id),
-            None => self.status = "Связь отменена: отпустите указатель на карточке".to_string(),
+        let hit = board_target_at(&self.graph_cards, Point::new(x, y), self.board_zoom, source);
+        let source_anchor = self.board_port_anchor.take();
+        match hit {
+            Some((id, anchor)) => self.connect_board_cards(source, id, source_anchor, Some(anchor)),
+            None => self.status = "Связь отменена: отпустите указатель на карточке или её порте".into(),
         }
     }
 
@@ -4739,34 +4793,9 @@ impl App {
                 self.link_from = Some(id);
                 self.status = "Выберите второй узел для связи".to_string();
             }
-            Some(source) if source == id => {
-                self.status = "Нельзя соединить узел с самим собой".to_string();
+            Some(source) => {
+                self.connect_board_cards(source, id, None, None);
             }
-            Some(source) => self.create_link(source, id),
-        }
-    }
-
-    fn create_link(&mut self, source: i64, target: i64) {
-        let Some(project) = &self.project else {
-            return;
-        };
-        let Ok(Some(board)) = project.db.get_default_board() else {
-            return;
-        };
-        let anchors = self.graph_cards.iter()
-            .find(|card| card.id == source)
-            .zip(self.graph_cards.iter().find(|card| card.id == target))
-            .map(|(from, to)| graph_anchor_pair(from, to))
-            .unwrap_or_else(|| ("right", "left"));
-        let spec = ConnectionSpec {
-            connection_type: "next".to_string(),
-            source_anchor: anchors.0.to_string(),
-            target_anchor: anchors.1.to_string(),
-            ..Default::default()
-        };
-        match project.db.create_board_connection(board.id, source, target, &spec) {
-            Ok(_) => self.load_graph(),
-            Err(e) => self.status = format!("Не удалось создать связь: {e}"),
         }
     }
 
@@ -4788,15 +4817,43 @@ impl App {
     }
 
     fn load_map(&mut self) {
-        self.ensure_file(RowKind::Map);
+        if self.map_studio.save_error.is_some() {
+            self.save_map(); if self.map_studio.save_error.is_some() { return; }
+        }
+        self.cancel_map_tool();
+        self.map_selected = None; self.map_connection_selected = None; self.map_multi.clear();
+        self.map_studio.details = false; self.browser_open = false; self.map_marker_search.clear();
+        let has_file = self.pages.iter().any(|row| row.kind == RowKind::Map);
+        if has_file { self.ensure_file(RowKind::Map); } else { self.active_map_file = None; }
         let Some(project) = &self.project else {
             self.status = "Сначала откройте или создайте проект".to_string();
             return;
         };
-        let loaded = MapData::load(&project.db);
-        match loaded {
-            Ok(map) => { self.map = map; self.refresh_map_image_handles(); self.refresh_map_world_object_names(); },
-            Err(e) => self.status = format!("Не удалось прочитать карту: {e}"),
+        self.map_studio.needs_file = false;
+        if !has_file {
+            project.db.set_active_map("");
+            let retired = project.db.get_project_setting("ww_first_map").ok().flatten() == Some(json!(true));
+            // No persistence merely for opening/cancelling the blank atlas. Never revive a removed map.
+            if retired || matches!(project.db.get_project_setting(writer_world_core::map_model::SETTING_KEY), Ok(None)) {
+                self.map_studio.needs_file = true;
+                self.map_studio.read_error = None; self.map_studio.save_error = None;
+                self.map = MapData::default(); self.refresh_map_image_handles(); self.refresh_map_world_object_names();
+                self.map_offset=(0.,0.); self.map_zoom=1.;
+                return;
+            }
+        }
+        let key = format!("{}{}", writer_world_core::map_model::SETTING_KEY, project.db.map_suffix());
+        self.map_studio.read_error = None; self.map_studio.save_error = None;
+        match project.db.get_project_setting(&key) {
+            Ok(value) if map_workspace::readable(value.as_ref()) => {
+                self.map = MapData::from_value(value);
+                self.refresh_map_image_handles(); self.refresh_map_world_object_names();
+            }
+            result => {
+                self.map_studio.read_error = Some(result.err().map(|e| e.to_string()).unwrap_or_else(|| "Данные карты имеют неизвестный формат.".into()));
+                self.map = MapData::default();
+                self.status = "Не удалось открыть карту. Сохранённые данные не изменены.".into();
+            }
         }
     }
 
@@ -4881,64 +4938,54 @@ impl App {
 
     /// Вписывает все метки карты в рабочую область, не меняя их координат.
     fn fit_map_content(&mut self) {
-        let viewport_w = (self.window_w - self.pages_w - self.world_w).max(320.0);
-        let viewport_h = 520.0f32;
-        if self.map.markers.is_empty() {
-            self.map_zoom = 1.0;
-            self.map_offset = (0.0, 0.0);
-            self.status = "На карте пока нет меток".to_string();
-            return;
+        let viewport = self.map_viewport_size();
+        let mut points: Vec<(f64, f64)> = self.map.markers.iter().map(|m|(m.x,m.y)).collect();
+        for drawing in &self.map.drawings { points.extend(drawing_points(drawing)); }
+        if let Some(&(w,h)) = self.map_image_sizes.get(&self.map.background_asset) {
+            let scale = (2400.0 / w.max(1) as f64).min(1600.0 / h.max(1) as f64).min(1.0);
+            points.extend([(0.,0.),(w as f64 * scale,h as f64 * scale)]);
         }
-        let min_x = self.map.markers.iter().map(|m| m.x as f32).fold(f32::INFINITY, f32::min);
-        let max_x = self.map.markers.iter().map(|m| m.x as f32).fold(f32::NEG_INFINITY, f32::max);
-        let min_y = self.map.markers.iter().map(|m| m.y as f32).fold(f32::INFINITY, f32::min);
-        let max_y = self.map.markers.iter().map(|m| m.y as f32).fold(f32::NEG_INFINITY, f32::max);
-        let content_w = (max_x - min_x).max(120.0);
-        let content_h = (max_y - min_y).max(120.0);
-        self.map_zoom = (0.88 * (viewport_w / content_w).min(viewport_h / content_h)).clamp(0.3, 3.0);
-        let center_x = (min_x + max_x) * 0.5;
-        let center_y = (min_y + max_y) * 0.5;
-        self.map_offset = (viewport_w * 0.5 - center_x * self.map_zoom, viewport_h * 0.5 - center_y * self.map_zoom);
-        self.status = format!("Вписано меток: {}", self.map.markers.len());
+        let mut x0 = f32::INFINITY; let mut y0 = x0; let mut x1 = -x0; let mut y1 = -x0;
+        for (x,y) in points { if x.is_finite() && y.is_finite() {
+            x0=x0.min(x as f32); x1=x1.max(x as f32); y0=y0.min(y as f32); y1=y1.max(y as f32);
+        }}
+        if !x0.is_finite() { self.map_zoom = 1.; self.map_offset=(0.,0.); return; }
+        self.map_zoom = ((viewport.width - 48.).max(1.) / (x1-x0).max(1.))
+            .min((viewport.height - 48.).max(1.) / (y1-y0).max(1.)).clamp(f32::EPSILON,1.6);
+        self.map_offset=((viewport.width-(x0+x1)*self.map_zoom)*0.5,(viewport.height-(y0+y1)*self.map_zoom)*0.5);
+        self.status = "Карта вписана в рабочую область".into();
     }
 
     /// Пересчитывает экранное смещение камеры после изменения масштаба.
     fn recenter_selected_map_marker(&mut self) {
         let Some(id) = self.map_selected.as_deref() else { return; };
         let Some(marker) = self.map.marker(id) else { return; };
-        let viewport_x = ((self.window_w - self.pages_w - self.world_w).max(320.0)) * 0.5;
+        let viewport = self.map_viewport_size();
         self.map_offset = (
-            viewport_x - marker.x as f32 * self.map_zoom,
-            300.0 - marker.y as f32 * self.map_zoom,
+            viewport.width * 0.5 - marker.x as f32 * self.map_zoom,
+            viewport.height * 0.5 - marker.y as f32 * self.map_zoom,
         );
     }
 
     fn save_map(&mut self) {
-        let Some(project) = &self.project else {
-            return;
-        };
-        if let Err(e) = self.map.save(&project.db) {
-            self.status = format!("Не удалось сохранить карту: {e}");
+        if self.map_studio.read_error.is_some() || self.project.is_none() { return; }
+        if self.map_studio.needs_file {
+            self.ensure_file(RowKind::Map);
+            if self.active_map_file.is_none() {
+                self.map_studio.save_error=Some("Не удалось создать файл карты.".into()); return;
+            }
+            self.map_studio.needs_file=false;
         }
-    }
-
-    fn add_marker(&mut self) {
-        if self.project.is_none() {
-            self.status = "Сначала откройте или создайте проект".to_string();
-            return;
+        let Some(project) = &self.project else { return; };
+        let key = format!("{}{}", writer_world_core::map_model::SETTING_KEY, project.db.map_suffix());
+        let result = project.db.get_project_setting(&key).and_then(|previous| {
+            let value = map_workspace::keep_legacy_fields(self.map.to_value(), previous.as_ref());
+            project.db.set_project_setting(&key, &value)
+        });
+        self.map_studio.save_error = result.err().map(|error| error.to_string());
+        if let Some(error) = &self.map_studio.save_error {
+            self.status = format!("Не удалось сохранить карту: {error}");
         }
-        let n = self.map.markers.len() as f64;
-        let id = self.map.add_marker("Метка", "location", 300.0 + n * 40.0, 300.0 + n * 20.0);
-        self.map_selected = Some(id);
-        self.map_marker_color_input.clear();
-        self.map_connection_selected = None;
-        self.map_connection_title.clear();
-        self.map_connection_color_input.clear();
-        self.map_connection_source.clear();
-        self.map_connection_target.clear();
-        self.map_connection_world_object.clear();
-        self.save_map();
-        self.status = "Метка добавлена".to_string();
     }
 
     /// Создаёт метку в координатах карты, полученных из позиции указателя на холсте.
@@ -4947,7 +4994,15 @@ impl App {
             self.status = "Сначала откройте или создайте проект".to_string();
             return;
         }
-        let id = self.map.add_marker("Метка", "location", x, y);
+        self.cancel_map_tool();
+        self.map_studio.folded = false; self.browser_open = false;
+        let mut number = self.map.markers.len() + 1;
+        let title = loop {
+            let candidate = format!("Место {number}");
+            if !self.map.markers.iter().any(|m| m.title == candidate) { break candidate; }
+            number += 1;
+        };
+        let id = self.map.add_marker(&title, "location", x, y);
         self.map_connection_selected = None;
         self.map_connection_title.clear();
         self.map_connection_color_input.clear();
@@ -4957,7 +5012,7 @@ impl App {
         self.map_selected = Some(id.clone());
         self.map_multi.clear();
         self.map_multi.insert(id.clone());
-        self.map_rename_text = "Метка".to_string();
+        self.map_rename_text = title;
         self.map_marker_color_input.clear();
         self.map_drawing_mode = false;
         self.save_map();
@@ -4967,6 +5022,7 @@ impl App {
     /// Контекстный выбор не запускает перетаскивание: открывает панель действий метки.
     fn map_context_select(&mut self, id: String) {
         let Some(title) = self.map.marker(&id).map(|marker| marker.title.clone()) else { return; };
+        self.cancel_map_tool(); self.browser_open = false; self.map_studio.folded = false;
         self.map_selected = Some(id.clone());
         self.map_connection_selected = None;
         self.map_connection_title.clear();
@@ -5016,6 +5072,7 @@ impl App {
 
     /// Выбирает связь по контекстному нажатию на её линию.
     fn map_context_select_connection(&mut self, id: String) {
+        self.cancel_map_tool(); self.browser_open = false; self.map_studio.folded = false;
         let Some(connection) = self.map.connection(&id) else { return; };
         self.map_connection_title = connection.get("title").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
         self.map_connection_color_input = connection.get("color").and_then(serde_json::Value::as_str).unwrap_or("#4C91C7").to_ascii_uppercase();
@@ -5033,8 +5090,11 @@ impl App {
 
     fn map_marker_label(&self, id: &str) -> String {
         self.map.marker(id).map(|marker| {
-            let short_id = id.chars().take(6).collect::<String>();
-            format!("{} ({})", marker.title, short_id)
+            let same_title: Vec<_> = self.map.markers.iter().filter(|m| m.title == marker.title).collect();
+            if same_title.len() == 1 { return marker.title.clone(); }
+            let suffix = id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+            let suffix = if same_title.iter().any(|m| m.id != id && m.id.ends_with(&suffix)) { id } else { &suffix };
+            format!("{} ({})", marker.title, suffix)
         }).unwrap_or_default()
     }
 
@@ -5159,32 +5219,6 @@ impl App {
         }
     }
 
-    fn delete_marker(&mut self) {
-        let Some(id) = self.map_selected.take() else {
-            self.status = "Сначала выберите метку".to_string();
-            return;
-        };
-        if self.map.remove_marker(&id) {
-            self.map_multi.remove(&id);
-            self.map_link_mode = false;
-            self.map_link_from = None;
-            self.map_drag = None;
-            self.map_connection_selected = None;
-            self.map_connection_title.clear();
-            self.map_connection_source.clear();
-            self.map_connection_target.clear();
-            self.map_connection_world_object.clear();
-            self.map_connection_color_input.clear();
-            self.map_rename_text.clear();
-            self.map_marker_color_input.clear();
-            self.refresh_map_image_handles();
-            self.save_map();
-            self.status = "Метка удалена".to_string();
-        } else {
-            self.status = "Метка не найдена".to_string();
-        }
-    }
-
     /// Кластер не объединяет записи: клик раскрывает одну метку для редактирования.
     /// Выбранная метка исключается из следующей группировки, поэтому кластер постепенно раскрывается.
     fn map_cluster_press(&mut self, ids: Vec<String>) {
@@ -5202,8 +5236,8 @@ impl App {
         }
         let required = if nearest.is_finite() && nearest > 0.1 { (58.0 / nearest) * 1.25 } else { 1.6 };
         self.map_zoom = (self.map_zoom * 1.6).max(self.map_zoom * required).min(3.0);
-        let viewport_w = (self.window_w - self.pages_w - self.world_w).max(320.0);
-        let viewport_h = 520.0f32;
+        let viewport = self.map_viewport_size();
+        let (viewport_w, viewport_h) = (viewport.width, viewport.height);
         self.map_offset = (viewport_w * 0.5 - center_x * self.map_zoom, viewport_h * 0.5 - center_y * self.map_zoom);
         let Some(id) = ids.into_iter().find(|id| self.map.marker(id).is_some()) else { return; };
         self.map_selected = Some(id.clone());
@@ -5259,7 +5293,9 @@ impl App {
     }
 
     fn map_press(&mut self, id: String, dx: f32, dy: f32) {
-        if self.modifiers.control() && !self.map_link_mode {
+        if self.map_link_mode { self.select_map_route_end(id); return; }
+        self.map_studio.confirm = None; self.browser_open = false; self.map_studio.folded = false;
+        if self.modifiers.control() {
             if !self.map_multi.remove(&id) {
                 self.map_multi.insert(id.clone());
             }
@@ -5285,25 +5321,7 @@ impl App {
         self.map_selected = Some(id.clone());
         self.map_rename_text = self.map.marker(&id).map(|marker| marker.title.clone()).unwrap_or_default();
         self.map_marker_color_input = self.map.marker(&id).map(|marker| marker.color.clone()).unwrap_or_default();
-        if !self.map_link_mode {
-            self.map_drag = Some(MapDrag { id, dx, dy });
-            return;
-        }
-        match self.map_link_from.take() {
-            None => {
-                self.map_link_from = Some(id);
-                self.status = "Выберите вторую метку".to_string();
-            }
-            Some(source) if source == id => {
-                self.status = "Нельзя соединить метку с самой собой".to_string();
-            }
-            Some(source) => {
-                if self.map.add_connection(&source, &id, "").is_some() {
-                    self.save_map();
-                    self.status = "Связь добавлена".to_string();
-                }
-            }
-        }
+        self.map_drag = Some(MapDrag { id, dx, dy });
     }
 
     fn map_move(&mut self, x: f32, y: f32) {
@@ -5338,7 +5356,7 @@ impl App {
             return;
         }
         if self.map.rename_marker(&id, &title) {
-            self.map_rename_text.clear();
+            self.map_rename_text = title;
             self.save_map();
             self.status = "Название метки обновлено".to_string();
         } else {
@@ -5963,6 +5981,8 @@ impl App {
     }
 
     fn show_tab(&mut self, kind: TabKind) {
+        self.board_preview = None;
+        self.cancel_board_link();
         match kind {
             TabKind::Editor => {
                 self.graph_view = false;
@@ -7587,6 +7607,10 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
+        if let Some(lines) = &edit.choice_lines {
+            body = body.push(text("Варианты ответа · каждый с новой строки").size(FONT_SMALL))
+                .push(text_editor(lines).height(Length::Fixed(76.0)).on_action(Message::BoardChoiceLines));
+        }
         for (index, (label, value)) in edit.custom.iter().enumerate() {
             body = body.push(
                 row![
@@ -7765,136 +7789,13 @@ impl App {
             .push(tool_button("", Tool::Save));
         // Панель доски — как в Python ToolPanel: выбор, карточка | масштаб.
         // Остальные сюжетные действия — в контекстном меню пустого места доски.
-        let board_row = Row::new()
-            .spacing(3)
-            .align_y(iced::alignment::Vertical::Center)
-            .push(board_tool_button(Tool::AddNode, false))
-            .push(separator())
-            .push(board_tool_button(Tool::BoardZoomIn, false))
-            .push(board_tool_button(Tool::BoardZoomOut, false))
-            .push(board_tool_button(Tool::BoardZoomReset, false))
-            .push(separator())
-            .push_maybe(self.selected.map(|_| text_btn("Редактировать", Message::OpenCardEdit)))
-            .push_maybe(self.selected_edge.map(|_| text_btn("Удалить связь", Message::DeleteSelectedEdge)));
-        // Панель карты — как в Python: рисование, метка, браузер, фон | масштаб.
-        let map_row = Row::new()
-            .spacing(3)
-            .align_y(iced::alignment::Vertical::Center)
-            .push(board_tool_button(Tool::MapDraw, self.map_drawing_mode))
-            .push(board_tool_button(Tool::AddMarker, false))
-            .push(outlined_icon_button(
-                ICON_MARKER_BROWSER, "Браузер меток", Message::MarkerBrowserToggle,
-                self.browser_open, TOOL_BTN, TOOL_BTN,
-            ))
-            .push(outlined_icon_button(
-                if self.map_labels_visible { ICON_LABELS_ON } else { ICON_LABELS_OFF },
-                if self.map_labels_visible { "Скрыть названия" } else { "Показать названия" },
-                Message::ToggleMapLabels, self.map_labels_visible, TOOL_BTN, TOOL_BTN,
-            ))
-            .push(outlined_icon_button(
-                ICON_IMAGE, "Выбрать фоновое изображение карты", Message::MapChooseBackground,
-                false, TOOL_BTN, TOOL_BTN,
-            ))
-            .push(outlined_icon_button(
-                ICON_IMAGE_DELETE, "Убрать фоновое изображение", Message::MapClearBackground,
-                false, TOOL_BTN, TOOL_BTN,
-            ))
-            .push(separator())
-            .push(board_tool_button(Tool::MapZoomIn, false))
-            .push(board_tool_button(Tool::MapZoomOut, false))
-            .push(board_tool_button(Tool::MapZoomReset, false));
-        let map_edit_row = Row::new()
-            .spacing(4)
-            .align_y(iced::alignment::Vertical::Center)
-            .push(text("Выбранная метка:").size(FONT_SMALL))
-            .push(text_input("Название", &self.map_rename_text).size(FONT_UI).padding([5.5, 8.0]).style(input_style)
-                .on_input(Message::MapRenameInput).width(Length::Fixed(190.0)))
-            .push(text_btn("Переименовать", Message::MapRenameSelected))
-            .push(separator())
-            .push(text("Цвет:").size(FONT_SMALL))
-            .push(text_input("#RRGGBB", &self.map_marker_color_input).size(FONT_UI).padding([5.5, 8.0]).style(input_style)
-                .on_input(Message::MapMarkerColorInput).width(Length::Fixed(104.0)))
-            .push(text_btn("Применить", Message::MapMarkerColorApply))
-            .push(text_btn("По типу", Message::MapMarkerColorReset))
-            .push(separator())
-            .push(text("Тип:").size(FONT_SMALL))
-            .push(button(text("Место").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4, 10])
-                .style(ui_btn_style(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(|m| map_marker_kind_is_selected(m, "location")).unwrap_or(false)))
-                .on_press(Message::MapSetKind("location".to_string())))
-            .push(button(text("Персонаж").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4, 10])
-                .style(ui_btn_style(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(|m| map_marker_kind_is_selected(m, "character")).unwrap_or(false)))
-                .on_press(Message::MapSetKind("character".to_string())))
-            .push(button(text("Событие").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4, 10])
-                .style(ui_btn_style(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(|m| map_marker_kind_is_selected(m, "event")).unwrap_or(false)))
-                .on_press(Message::MapSetKind("event".to_string())))
-            .push(button(text("Предмет").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4, 10])
-                .style(ui_btn_style(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(|m| map_marker_kind_is_selected(m, "item")).unwrap_or(false)))
-                .on_press(Message::MapSetKind("item".to_string())))
-            .push(button(text("Организация").size(FONT_UI)).height(Length::Fixed(TOOL_BTN)).padding([4, 10])
-                .style(ui_btn_style(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(|m| map_marker_kind_is_selected(m, "organization")).unwrap_or(false)))
-                .on_press(Message::MapSetKind("organization".to_string())))
-            .push(separator())
-            .push(text(self.map_selected.as_deref().and_then(|id| self.map.marker(id)).map(map_marker_image_label).unwrap_or_else(|| "Без изображения".to_string())).size(FONT_SMALL).color(pal_muted()))
-            .push(text_btn("Изображение метки…", Message::MapChooseMarkerImage))
-            .push(text_btn("Убрать изображение", Message::MapClearMarkerImage))
-            .push(separator())
-            .push(text_btn("Бирюзовый", Message::MapMarkerColorPreset("#2FAFA3".to_string())))
-            .push(text_btn("Оранжевый", Message::MapMarkerColorPreset("#D98A4E".to_string())))
-            .push(text_btn("Фиолетовый", Message::MapMarkerColorPreset("#9876BD".to_string())))
-            .push(text_btn("Синий", Message::MapMarkerColorPreset("#568FC5".to_string())))
-            .push(separator())
-            .push(text_btn(if self.map_link_mode { "Связь меток: выкл." } else { "Связь меток" }, Message::Tool(Tool::MapLink)))
-            .push(text_btn("Удалить метку", Message::Tool(Tool::DeleteMarker)));
-        // Панель выбранной метки показывается только при выборе (аналог меню метки в Python).
-        let map_edit_row: Element<'_, Message> = if self.map_selected.is_some() {
-            map_edit_row.into()
-        } else {
-            Row::new().into()
-        };
-        let map_connection_row: Element<'_, Message> = if let Some(connection_id) = self.map_connection_selected.as_deref() {
-            let linked_object_id = self.map.connection(connection_id)
-                .and_then(|connection| connection.get("world_object_id"))
-                .and_then(serde_json::Value::as_i64);
-            let mut row = Row::new().spacing(4)
-                .push(text("Выбранная связь:").size(FONT_SMALL))
-                .push(pick_list(self.map_connection_world_object_options(), Some(self.map_connection_world_object.clone()), Message::MapConnectionWorldObject).width(Length::Fixed(230.0)).style(combo_style).menu_style(combo_menu_style).padding([6.5, 8.0]))
-                .push(pick_list(self.map_marker_options(), Some(self.map_connection_source.clone()), Message::MapConnectionSource).width(Length::Fixed(170.0)).style(combo_style).menu_style(combo_menu_style).padding([6.5, 8.0]))
-                .push(pick_list(self.map_marker_options(), Some(self.map_connection_target.clone()), Message::MapConnectionTarget).width(Length::Fixed(170.0)).style(combo_style).menu_style(combo_menu_style).padding([6.5, 8.0]))
-                .push(text_input("Подпись связи", &self.map_connection_title).padding([6.5, 8.0]).style(input_style)
-                    .on_input(Message::MapConnectionTitleInput).width(Length::Fixed(180.0)))
-                .push(text_btn("Переименовать", Message::MapConnectionRename))
-                .push(separator())
-                .push(text("Цвет:").size(FONT_SMALL))
-                .push(text_input("#RRGGBB", &self.map_connection_color_input).padding([6.5, 8.0]).style(input_style)
-                    .on_input(Message::MapConnectionColorInput).width(Length::Fixed(104.0)))
-                .push(text_btn("Применить", Message::MapConnectionColorApply))
-                .push(text_btn("По умолчанию", Message::MapConnectionColorReset));
-            if let Some(object_id) = linked_object_id {
-                row = row.push(text_btn("Открыть объект", Message::MapOpenWorldObject(object_id)));
-            }
-            row.push(text_btn("Синий", Message::MapConnectionColorPreset("#4C91C7".to_string())))
-                .push(text_btn("Зелёный", Message::MapConnectionColorPreset("#4E9A72".to_string())))
-                .push(text_btn("Красный", Message::MapConnectionColorPreset("#D65A5A".to_string())))
-                .push(text_btn("Фиолетовый", Message::MapConnectionColorPreset("#9670C2".to_string())))
-                .push(text_btn("Оранжевый", Message::MapConnectionColorPreset("#D98A4E".to_string())))
-                .push(text_btn("Бирюзовый", Message::MapConnectionColorPreset("#2FAFA3".to_string())))
-                .push(text_btn("Удалить связь", Message::MapConnectionDelete))
-                .into()
-        } else { Row::new().into() };
-        let map_drawings_row: Element<'_, Message> = if self.map.drawings.is_empty() {
-            Row::new().into()
-        } else {
-            Row::new().spacing(4)
-                .push(text(format!("Штрихов: {}", self.map.drawings.len())).size(FONT_SMALL))
-                .push(text_btn("Отменить последний", Message::Tool(Tool::MapUndoDrawing)))
-                .push(text_btn("Очистить всё", Message::Tool(Tool::MapClearDrawings)))
-                .into()
-        };
+        let board_row = self.board_tools();
         // У каждой вкладки своя панель. Сохранение и открытие — только в меню «Файл», как в Python.
         let tab_rows: Element<'_, Message> = match self.active_tab() {
             TabKind::Editor => column![format_row].into(),
+            TabKind::Board if self.board_preview.is_some() => board_row,
             TabKind::Board => column![board_row, self.card_edit_panel(), self.edge_label_panel(), self.dialogue_import_panel(), self.variables_panel()].into(),
-            TabKind::Map => column![map_row, map_edit_row, map_connection_row, map_drawings_row, self.marker_browser_panel()].into(),
+            TabKind::Map => self.map_tools(),
         };
         let tool_container = container(tab_rows)
             .width(Length::Fill)
@@ -7907,24 +7808,25 @@ impl App {
     }
 
     fn status_bar(&self) -> Element<'_, Message> {
+        let mut status = row![
+            container(text(self.status.clone()).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None))
+                .width(Length::Fill)
+                .clip(true),
+        ].spacing(4).align_y(iced::alignment::Vertical::Center);
+        if matches!(self.active_tab(), TabKind::Editor) {
+            status = status
+                .push(text_btn("−", Message::PageZoom(-10)))
+                .push(tip(text_btn(format!("{}%", page_zoom_percent()), Message::PageZoom(0)),
+                    "Масштаб листа: Ctrl + колесо. Нажатие вернёт 100%", tooltip::Position::Top))
+                .push(text_btn("+", Message::PageZoom(10)));
+        }
         column![
             hline(),
-            container(row![
-                container(text(self.status.clone()).size(FONT_UI).color(pal_muted()).wrapping(iced::widget::text::Wrapping::None))
-                    .width(Length::Fill)
-                    .clip(true),
-                text_btn("−", Message::PageZoom(-10)),
-                tip(text_btn(format!("{}%", page_zoom_percent()), Message::PageZoom(0)), "Масштаб листа: Ctrl + колесо. Нажатие вернёт 100%", tooltip::Position::Top),
-                text_btn("+", Message::PageZoom(10)),
-            ].spacing(4).align_y(iced::alignment::Vertical::Center))
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(|_theme| container::Style {
-                    background: Some(Background::Color(pal_panel())),
-                    ..Default::default()
-                }),
-        ]
-        .into()
+            container(status).width(Length::Fill).padding([5, 10]).style(|_theme| container::Style {
+                background: Some(Background::Color(pal_panel())),
+                ..Default::default()
+            }),
+        ].into()
     }
 
     /// Левая панель: дерево страниц и папок, действия над выбранным элементом.
@@ -8128,30 +8030,9 @@ impl App {
         let body: Element<'_, Message> = if self.project.is_none() {
             self.welcome_view()
         } else if self.map_view {
-            Canvas::new(MapCanvas { map: &self.map, offset: self.map_offset, selected: self.map_selected.as_deref(), multi: &self.map_multi, zoom: self.map_zoom, show_labels: self.map_labels_visible, drawing_mode: self.map_drawing_mode, drawing_preview: &self.map_drawing_points, image_handles: &self.map_image_handles, image_sizes: &self.map_image_sizes, world_object_names: &self.map_world_object_names })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            self.map_workspace()
         } else if self.graph_view {
-            column![
-                Canvas::new(GraphCanvas {
-                    cards: &self.graph_cards,
-                    edges: &self.graph_edges,
-                    selected: self.selected,
-                    zoom: self.board_zoom,
-                    offset: self.graph_offset,
-                    pan_active: self.graph_pan_last.is_some(),
-                    image_handles: &self.graph_image_handles,
-                    port_from: self.port_from,
-                    port_pointer: self.port_pointer,
-                    selected_edge: self.selected_edge,
-                    multi: &self.board_multi,
-                    band: self.board_band,
-                })
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            ]
-                .into()
+            self.board_body()
         } else {
             scrollable(canvas)
                 .direction(if wide {
@@ -8968,12 +8849,16 @@ struct GraphCanvas<'a> {
     edges: &'a [BoardConnection],
     selected: Option<i64>,
     zoom: f32,
+    viewport: &'a std::cell::Cell<Option<Size>>,
     offset: (f32, f32),
     pan_active: bool,
     image_handles: &'a HashMap<i64, (ImageHandle, (u32, u32))>,
     /// Карточка, от выхода которой тянется новая связь, и текущая точка указателя (модель).
     port_from: Option<i64>,
     port_pointer: Option<(f32, f32)>,
+    port_anchor: Option<&'static str>,
+    drag_active: bool,
+    link_mode: bool,
     selected_edge: Option<i64>,
     multi: &'a HashSet<i64>,
     band: Option<(Point, Point)>,
@@ -9259,13 +9144,10 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     let m = graph_screen_to_model(p, z, self.offset);
                     // Средняя кнопка мыши перемещает всё полотно, не меняя координаты узлов.
                     // Выход справа (круг на правом крае) тянет новую связь.
-                    let port_radius = 9.0 / z;
-                    if let Some(card) = self.cards.iter().rev().find(|c| {
-                        let size = card_size(c);
-                        let port = Point::new(c.x as f32 + size.width, c.y as f32 + size.height * 0.5);
-                        (port.x - m.x).hypot(port.y - m.y) <= port_radius
-                    }) {
-                        return (event::Status::Captured, Some(Message::GraphPortPress { id: card.id }));
+                    if let Some((id, anchor)) = board_port_at(self.cards, m, z) {
+                        let message = if self.link_mode { Message::GraphPress { id, dx: 0.0, dy: 0.0 } }
+                                      else { Message::GraphPortPress { id, anchor } };
+                        return (event::Status::Captured, Some(message));
                     }
                     if let Some(card) = self.cards.iter().rev().find(|c| node_contains(c, m)) {
                         let message = Message::GraphPress {
@@ -9274,6 +9156,9 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                             dy: m.y - card.y as f32,
                         };
                         return (event::Status::Captured, Some(message));
+                    }
+                    if self.link_mode {
+                        return (event::Status::Captured, Some(Message::Tool(Tool::BoardSelect)));
                     }
                     // Клик по кривой связи выбирает связь (с допуском в несколько пикселей).
                     if let Some(id) = self.edge_at(m, z) {
@@ -9315,12 +9200,28 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 Some(p) => { let model = graph_screen_to_model(p, z, self.offset); (event::Status::Ignored, Some(Message::GraphMove { x: model.x, y: model.y })) },
                 None => (event::Status::Ignored, None),
             },
-            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => match cursor.position_in(bounds) {
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if self.drag_active => match cursor.position_in(bounds) {
                 Some(p) => { let model = graph_screen_to_model(p, z, self.offset); (event::Status::Ignored, Some(Message::GraphDrop { x: model.x, y: model.y })) },
                 None => (event::Status::Ignored, Some(Message::GraphRelease)),
             },
             _ => (event::Status::Ignored, None),
         }
+    }
+
+    fn mouse_interaction(&self, _: &(), bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default() };
+        let m = graph_screen_to_model(p, self.zoom, self.offset);
+        if self.pan_active { return mouse::Interaction::Grabbing; }
+        if let Some(source) = self.port_from {
+            return match board_target_at(self.cards,m,self.zoom,source) {
+                Some((id,_)) if link_candidate(self.cards,self.edges,source,id).is_err() => mouse::Interaction::NotAllowed,
+                Some(_) => mouse::Interaction::Pointer, None => mouse::Interaction::Crosshair,
+            };
+        }
+        if self.link_mode || board_port_at(self.cards,m,self.zoom).is_some() { return mouse::Interaction::Crosshair; }
+        if self.cards.iter().rev().any(|c|node_contains(c,m)) { return mouse::Interaction::Grab; }
+        if self.edge_at(m,self.zoom).is_some() { return mouse::Interaction::Pointer; }
+        mouse::Interaction::default()
     }
 
     fn draw(
@@ -9332,7 +9233,8 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let z = self.zoom;
-        let mut frame = Frame::new(renderer, bounds.size());
+        self.viewport.set(Some(bounds.size()));
+        let mut frame = clipped_frame(renderer, bounds);
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), pal_bg());
         // Камера сдвигает сетку, узлы и связи единым полотном; фон остаётся неподвижным.
         frame.translate(iced::Vector::new(self.offset.0, self.offset.1));
@@ -9359,7 +9261,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0 * z);
                 let chosen = self.selected_edge == Some(edge.id);
                 let touches = chosen || self.multi.contains(&a.id) || self.multi.contains(&b.id);
-                let base_color = if edge.connection_type == "choice" { Color::from_rgb8(0x9B, 0x70, 0xC2) } else { pal_muted() };
+                let base_color = if edge.connection_type == "choice" { if is_dark() { hex(0xCEA3EE) } else { hex(0x714395) } } else { pal_muted() };
                 let edge_color = if touches { pal_accent() } else { base_color };
                 let width = if chosen { 3.2 * z } else if touches { 2.4 * z } else { 1.6 * z };
                 let curve = canvas::Path::new(|builder| {
@@ -9392,7 +9294,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     frame.fill_text(canvas::Text {
                         content: label,
                         position: Point::new(pill.x + 7.0 * z, pill.y + 3.0 * z),
-                        color: edge_color,
+                        color: pal_text(),
                         size: iced::Pixels(11.0 * z),
                         font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
                         ..canvas::Text::default()
@@ -9401,29 +9303,25 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             }
         }
 
-        // Тянущаяся связь: от выхода источника до указателя; цель подсвечивается под указателем.
-        if let (Some(source), Some((px, py))) = (self.port_from, self.port_pointer) {
-            if let Some(a) = by_id.get(&source) {
-                let pointer_model = Point::new(px, py);
-                let source_anchor = graph_anchor_toward_point(a, pointer_model);
-                let target_anchor = opposite_graph_anchor(source_anchor);
-                let from_model = graph_anchor_point(a, source_anchor);
-                let from = Point::new(from_model.x * z, from_model.y * z);
-                let to = Point::new(px * z, py * z);
-                let (c1, c2) = edge_curve_for_anchors(from, to, source_anchor, target_anchor, 40.0 * z);
-                let path = canvas::Path::new(|builder| {
-                    builder.move_to(from);
-                    builder.bezier_curve_to(c1, c2, to);
-                });
-                frame.stroke(&path, canvas::Stroke::default().with_color(pal_accent()).with_width(2.0 * z));
-            }
+        // Одна модель попадания для наведения, магнитного предпросмотра и отпускания.
+        let hit = self.port_from.zip(self.port_pointer).and_then(|(src, (x, y))|
+            board_target_at(self.cards, Point::new(x, y), z, src));
+        let target_ok = self.port_from.zip(hit).map(|(src, (id, _))| link_candidate(self.cards, self.edges, src, id).is_ok());
+        let target_color = if target_ok == Some(false) { Color::from_rgb8(0xce, 0x53, 0x48) } else { pal_accent() };
+        if let (Some(a), Some((px, py))) = (self.port_from.and_then(|id| by_id.get(&id)), self.port_pointer) {
+            let pointer = Point::new(px, py);
+            let attached = hit.and_then(|(id, anchor)| by_id.get(&id).map(|card| (*card, anchor)));
+            let sa = self.port_anchor.unwrap_or_else(|| attached.map_or_else(|| graph_anchor_toward_point(a, pointer), |(b,_)| graph_anchor_pair(a,b).0));
+            let ta = attached.map_or(opposite_graph_anchor(sa), |(_, anchor)| anchor);
+            let from = graph_anchor_point(a, sa);
+            let to = attached.map_or(pointer, |(b, anchor)| graph_anchor_point(b, anchor));
+            let from = Point::new(from.x*z, from.y*z);
+            let to = Point::new(to.x*z, to.y*z);
+            let (c1,c2) = edge_curve_for_anchors(from, to, sa, ta, 40.0*z);
+            let path = canvas::Path::new(|p| {p.move_to(from); p.bezier_curve_to(c1,c2,to);});
+            frame.stroke(&path, canvas::Stroke::default().with_color(target_color).with_width(2.4*z));
+            frame.fill(&arrow_head(c2,to,z), target_color);
         }
-        let drop_target = match (self.port_from, self.port_pointer) {
-            (Some(source), Some((px, py))) => self.cards.iter().rev()
-                .find(|c| c.id != source && node_contains(c, Point::new(px, py)))
-                .map(|c| c.id),
-            _ => None,
-        };
 
         // Число связей у каждой карточки для нижней строки.
         let mut degree: HashMap<i64, usize> = HashMap::new();
@@ -9438,7 +9336,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             let size = Size::new(raw.width * z, raw.height * z);
             let accent = card_accent(card);
             let selected = self.multi.contains(&card.id);
-            let is_target = drop_target == Some(card.id);
+            let is_target = hit.map(|h|h.0) == Some(card.id);
             let radius = 10.0 * z;
             let dark = is_dark();
             let surface = if dark { Color::from_rgb8(0x2A, 0x30, 0x39) } else { Color::WHITE };
@@ -9451,7 +9349,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             // Тело карточки и рамка: выбранная и цель связи — акцентная, остальные — тонкая.
             let body = rounded_rect(origin, size, radius);
             frame.fill(&body, surface);
-            let (outline, outline_w) = if selected || is_target { (pal_accent(), 2.0 * z) } else { (pal_border(), 1.0 * z) };
+            let (outline, outline_w) = if is_target { (target_color, 3.0*z) } else if selected || self.port_from == Some(card.id) { (pal_accent(), 2.0 * z) } else { (pal_border(), 1.0 * z) };
             frame.stroke(&body, canvas::Stroke::default().with_color(outline).with_width(outline_w));
 
             // Новый дизайн: лёгкая тонированная шапка, цветная полоса сверху и точка типа.
@@ -9462,8 +9360,8 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             frame.fill_text(canvas::Text {
                 content: badge,
                 position: Point::new(origin.x + 24.0 * z, origin.y + 9.5 * z),
-                color: accent,
-                size: iced::Pixels(10.0 * z),
+                color: pal_text(),
+                size: iced::Pixels(11.0 * z),
                 font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
                 ..canvas::Text::default()
             });
@@ -9567,10 +9465,14 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             }
 
             // Точки подключения по обеим сторонам: кольцо акцентного цвета на поверхности карточки.
-            for anchor_x in [origin.x, origin.x + size.width] {
-                let anchor = canvas::Path::circle(Point::new(anchor_x, origin.y + size.height * 0.5), 5.0 * z);
-                frame.fill(&anchor, surface);
-                frame.stroke(&anchor, canvas::Stroke::default().with_color(accent).with_width(1.6 * z));
+            for side in ["top", "bottom", "left", "right"] {
+                let p = graph_anchor_point(card, side);
+                let hovered = cursor.position_in(bounds).map(|s|graph_screen_to_model(s,z,self.offset))
+                    .map_or(false, |m| (m.x-p.x).hypot(m.y-p.y)*z <= 10.0);
+                let snapped = hit == Some((card.id,side));
+                let anchor = canvas::Path::circle(Point::new(p.x*z,p.y*z), if snapped || hovered { 6.5 } else { (4.4*z).clamp(2.8,7.0) });
+                frame.fill(&anchor, if snapped { target_color } else if hovered { pal_accent() } else { surface });
+                frame.stroke(&anchor, canvas::Stroke::default().with_color(if snapped { target_color } else { pal_accent() }).with_width(1.4));
             }
         }
 
@@ -9601,8 +9503,9 @@ fn clamp_map_zoom(zoom: f32) -> f32 { zoom.clamp(0.3, 3.0) }
 
 /// Масштабирует относительно позиции указателя, сохраняя точку под курсором.
 fn map_zoom_at(zoom: f32, offset: (f32, f32), cursor: (f32, f32), factor: f32) -> (f32, (f32, f32)) {
-    let next = clamp_map_zoom(zoom * factor.max(0.01));
-    let ratio = next / zoom.max(0.001);
+    let proposed = zoom * factor.max(0.01);
+    let next = if zoom < 0.3 { proposed.clamp(f32::EPSILON,3.0) } else { clamp_map_zoom(proposed) };
+    let ratio = next / zoom.max(f32::EPSILON);
     let next_offset = (cursor.0 - (cursor.0 - offset.0) * ratio, cursor.1 - (cursor.1 - offset.1) * ratio);
     (next, next_offset)
 }
@@ -9689,6 +9592,11 @@ struct MapCanvas<'a> {
     zoom: f32,
     offset: (f32, f32),
     show_labels: bool,
+    placing: bool,
+    linking: bool,
+    link_from: Option<&'a str>,
+    selected_route: Option<&'a str>,
+    viewport: &'a std::cell::Cell<Option<Size>>,
     drawing_mode: bool,
     drawing_preview: &'a [(f64, f64)],
     image_handles: &'a HashMap<String, ImageHandle>,
@@ -9709,10 +9617,11 @@ fn point_segment_distance(point: Point, start: Point, end: Point) -> f32 {
     ((point.x - nearest.x).powi(2) + (point.y - nearest.y).powi(2)).sqrt()
 }
 
-fn marker_contains(marker: &writer_world_core::map_model::MapMarker, p: Point) -> bool {
+fn marker_contains(marker: &writer_world_core::map_model::MapMarker, p: Point, zoom: f32) -> bool {
     let dx = p.x - marker.x as f32;
     let dy = p.y - marker.y as f32;
-    dx * dx + dy * dy <= 144.0
+    let radius = (10. * zoom.clamp(0.6,1.6) + 2.) / zoom.max(f32::EPSILON);
+    dx * dx + dy * dy <= radius * radius
 }
 
 #[derive(Debug, Default)]
@@ -9720,6 +9629,7 @@ struct MapCanvasState {
     drawing_active: bool,
     pan_active: bool,
     last_pan_cursor: Option<Point>,
+    left_panning: bool,
 }
 
 impl<'a> canvas::Program<Message> for MapCanvas<'a> {
@@ -9733,6 +9643,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> (event::Status, Option<Message>) {
         let z = self.zoom;
+        self.viewport.set(Some(bounds.size()));
         if !self.drawing_mode { state.drawing_active = false; }
         match event {
             // Колесо масштабирует карту относительно положения курсора, как Python MapView.wheelEvent.
@@ -9750,8 +9661,9 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
             }
             // Средняя кнопка мыши панорамирует карту, не перемещая метки.
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
-                state.pan_active = true;
-                state.last_pan_cursor = cursor.position_in(bounds);
+                let Some(p) = cursor.position_in(bounds) else { return (event::Status::Ignored,None); };
+                state.pan_active = true; state.left_panning = false;
+                state.last_pan_cursor = Some(p);
                 (event::Status::Captured, None)
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) if state.pan_active => {
@@ -9763,7 +9675,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                     } else { (event::Status::Captured, None) }
                 } else { (event::Status::Captured, None) }
             }
-            canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)) if state.pan_active => {
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(b)) if state.pan_active && b == if state.left_panning { mouse::Button::Left } else { mouse::Button::Middle } => {
                 state.pan_active = false;
                 state.last_pan_cursor = None;
                 (event::Status::Captured, None)
@@ -9773,7 +9685,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if !self.drawing_mode => {
                 if let Some(p) = cursor.position_in(bounds) {
                     let model = Point::new((p.x - self.offset.0) / z, (p.y - self.offset.1) / z);
-                    for group in map_cluster_groups(self.map, z, self.selected) {
+                    for group in self.groups() {
                         let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
                             (x + self.map.markers[*index].x as f32 * z, y + self.map.markers[*index].y as f32 * z)
                         });
@@ -9785,7 +9697,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                             return (event::Status::Captured, Some(Message::CtxOpen(CtxMenu::MapCluster(ids))));
                         }
                     }
-                    if let Some(marker) = self.map.markers.iter().rev().find(|marker| marker_contains(marker, model)) {
+                    if let Some(marker) = self.map.markers.iter().rev().find(|marker| marker_contains(marker, model, self.zoom)) {
                         return (event::Status::Captured, Some(Message::CtxOpen(CtxMenu::MapMarker(marker.id.clone()))));
                     }
                     if let Some(connection) = self.map.connections.iter().rev().find(|connection| {
@@ -9801,6 +9713,10 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                     return (event::Status::Captured, Some(Message::CtxOpen(CtxMenu::MapEmpty { x: model.x as f64, y: model.y as f64 })));
                 }
                 (event::Status::Ignored, None)
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if self.placing => {
+                let Some(p) = cursor.position_in(bounds) else { return (event::Status::Ignored,None); };
+                (event::Status::Captured, Some(Message::MapAddMarkerAt { x:((p.x-self.offset.0)/z) as f64, y:((p.y-self.offset.1)/z) as f64 }))
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if self.drawing_mode => {
                 if let Some(p) = cursor.position_in(bounds) {
@@ -9821,7 +9737,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_in(bounds) {
                     let m = Point::new((p.x - self.offset.0) / z, (p.y - self.offset.1) / z);
-                    for group in map_cluster_groups(self.map, z, self.selected) {
+                    for group in self.groups() {
                         let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
                             (x + self.map.markers[*index].x as f32 * z, y + self.map.markers[*index].y as f32 * z)
                         });
@@ -9832,13 +9748,18 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                             return (event::Status::Captured, Some(Message::MapClusterPress { ids }));
                         }
                     }
-                    if let Some(marker) = self.map.markers.iter().rev().find(|mk| marker_contains(mk, m)) {
+                    if let Some(marker) = self.map.markers.iter().rev().find(|mk| marker_contains(mk, m, self.zoom)) {
                         let message = Message::MapPress {
                             id: marker.id.clone(),
                             dx: m.x - marker.x as f32,
                             dy: m.y - marker.y as f32,
                         };
                         return (event::Status::Captured, Some(message));
+                    }
+                    if !self.linking {
+                        if let Some(id) = self.route_at(m) { return (event::Status::Captured, Some(Message::MapContextSelectConnection(id.to_owned()))); }
+                        state.pan_active = true; state.left_panning = true; state.last_pan_cursor = Some(p);
+                        return (event::Status::Captured,None);
                     }
                 }
                 (event::Status::Ignored, None)
@@ -9863,7 +9784,8 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let z = self.zoom;
-        let mut frame = Frame::new(renderer, bounds.size());
+        self.viewport.set(Some(bounds.size()));
+        let mut frame = clipped_frame(renderer, bounds);
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), if is_dark() { Color::from_rgb8(0x20, 0x24, 0x2A) } else { Color::from_rgb8(0xF7, 0xF8, 0xFA) });
         // Фон, рисунки, связи и метки перемещаются вместе с камерой.
         frame.translate(iced::Vector::new(self.offset.0, self.offset.1));
@@ -9923,7 +9845,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         // Координаты курсора переводятся обратно в систему координат карты; модель не меняется.
         let hovered_marker_id = cursor.position_in(bounds).and_then(|screen| {
             let model = Point::new((screen.x - self.offset.0) / z, (screen.y - self.offset.1) / z);
-            self.map.markers.iter().rev().find(|marker| marker_contains(marker, model)).map(|marker| marker.id.as_str())
+            self.map.markers.iter().rev().find(|marker| marker_contains(marker, model, self.zoom)).map(|marker| marker.id.as_str())
         });
 
         // Индекс меток исключает повторный O(число_меток) поиск для каждой связи.
@@ -9950,7 +9872,14 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                     let edge_color = connection.get("color").and_then(serde_json::Value::as_str)
                         .filter(|value| value.len() == 7 && value.starts_with('#') && value[1..].chars().all(|c| c.is_ascii_hexdigit()))
                         .map(parse_color).unwrap_or(fallback);
-                    frame.stroke(&path, canvas::Stroke::default().with_color(edge_color).with_width(1.8 * z));
+                    let route_id = connection.get("id").and_then(Value::as_str);
+                    let active = self.selected_route.is_some() && self.selected_route == route_id;
+                    let hovered = route_id.is_some() && route_id == hovered_connection.and_then(|c| c.get("id")?.as_str());
+                    if active || hovered {
+                        let halo = Color { a: 0.35, ..pal_accent() };
+                        frame.stroke(&path, canvas::Stroke::default().with_color(halo).with_width(9.));
+                    }
+                    frame.stroke(&path, canvas::Stroke::default().with_color(edge_color).with_width(if active || hovered { 3. } else { (1.8*z).max(1.2) }));
                     let label = connection.get("title").and_then(serde_json::Value::as_str).unwrap_or("");
                     if (self.show_labels || hovered_connection.and_then(|hovered| hovered.get("id").and_then(serde_json::Value::as_str)) == connection.get("id").and_then(serde_json::Value::as_str)) && !label.is_empty() {
                         let mid = Point::new((ma.x as f32 + mb.x as f32) * 0.5 * z, (ma.y as f32 + mb.y as f32) * 0.5 * z);
@@ -9972,7 +9901,13 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         }
 
         // Кластеры имеют фиксированный экранный размер и не меняют исходные записи меток.
-        let cluster_groups = map_cluster_groups(self.map, z, self.selected);
+        if let Some((source, cursor)) = self.link_from.and_then(|id| self.map.marker(id)).zip(cursor.position_in(bounds)) {
+            let start = Point::new(source.x as f32 * z, source.y as f32 * z);
+            let end = hovered_marker_id.and_then(|id| self.map.marker(id)).map(|m| Point::new(m.x as f32*z,m.y as f32*z))
+                .unwrap_or(Point::new(cursor.x-self.offset.0,cursor.y-self.offset.1));
+            frame.stroke(&canvas::Path::line(start,end),canvas::Stroke::default().with_color(pal_accent()).with_width(2.5));
+        }
+        let cluster_groups = self.groups();
         let mut clustered: HashSet<usize> = HashSet::new();
         for group in &cluster_groups {
             let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
@@ -10001,35 +9936,62 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                     _ => pal_accent(),
                 }
             } else { parse_color(&marker.color) };
-            let circle = canvas::Path::circle(center, 10.0 * z);
+            let ui_scale = z.clamp(0.6,1.6);
+            let circle = canvas::Path::circle(center, 10.0 * ui_scale);
             frame.fill(&circle, fill);
             if let Some(handle) = self.image_handles.get(&marker.image_path).filter(|_| !marker.image_path.is_empty()) {
-                let image_bounds = Rectangle::new(Point::new(center.x - 9.0 * z, center.y - 9.0 * z), Size::new(18.0 * z, 18.0 * z));
+                let image_bounds = Rectangle::new(Point::new(center.x - 9.0 * ui_scale, center.y - 9.0 * ui_scale), Size::new(18.0 * ui_scale, 18.0 * ui_scale));
                 frame.draw_image(image_bounds, canvas::Image::new(handle.clone()).filter_method(iced::widget::image::FilterMethod::Linear));
             }
             let selected = self.selected == Some(marker.id.as_str()) || self.multi.contains(marker.id.as_str());
             frame.stroke(&circle, canvas::Stroke::default().with_color(if selected { pal_text() } else { Color::WHITE }).with_width(if selected { 3.0 } else { 1.5 }));
             if marker.image_path.is_empty() || !self.image_handles.contains_key(&marker.image_path) {
-                let glyph = match marker.kind.as_str() { "character" => "P", "event" => "E", "item" => "I", "organization" => "O", _ => "M" };
-                frame.fill_text(canvas::Text { content: glyph.to_string(), position: Point::new(center.x - 3.5 * z, center.y - 6.5 * z), color: Color::WHITE, size: iced::Pixels(9.0 * z), ..canvas::Text::default() });
+                let glyph = match marker.kind.as_str() { "character" => "П", "event" => "С", "item" => "В", "organization" => "О", _ => "М" };
+                frame.fill_text(canvas::Text { content: glyph.to_string(), position: Point::new(center.x - 3.5 * ui_scale, center.y - 6.5 * ui_scale), color: Color::WHITE, size: iced::Pixels(9.0 * ui_scale), ..canvas::Text::default() });
             }
             // Названия меток и связей включаются общей настройкой, как в Python.
-            if self.show_labels || hovered_marker_id == Some(marker.id.as_str()) {
-                let label_width = (marker.title.chars().count() as f32 * 7.0 + 12.0).min(180.0) * z;
-                let label_pos = Point::new(center.x + 15.0 * z, center.y - 10.0 * z);
-                frame.fill_rectangle(label_pos, Size::new(label_width, 20.0 * z), if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x37) } else { Color::WHITE });
-                frame.stroke(&canvas::Path::rectangle(label_pos, Size::new(label_width, 20.0 * z)), canvas::Stroke::default().with_color(if selected { pal_accent() } else { pal_border() }).with_width(1.0 * z));
+            if self.link_from == Some(marker.id.as_str()) || (self.linking && hovered_marker_id == Some(marker.id.as_str())) {
+                frame.stroke(&canvas::Path::circle(center, 10. * ui_scale + 6.), canvas::Stroke::default().with_color(pal_accent()).with_width(3.));
+            }
+            if self.show_labels || selected || hovered_marker_id == Some(marker.id.as_str()) {
+                let label_width = (marker.title.chars().count() as f32 * 7.0 + 12.0).min(180.0) * ui_scale;
+                let label_pos = Point::new(center.x + 15.0 * ui_scale, center.y - 10.0 * ui_scale);
+                frame.fill_rectangle(label_pos, Size::new(label_width, 20.0 * ui_scale), if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x37) } else { Color::WHITE });
+                frame.stroke(&canvas::Path::rectangle(label_pos, Size::new(label_width, 20.0 * ui_scale)), canvas::Stroke::default().with_color(if selected { pal_accent() } else { pal_border() }).with_width(1.0 * ui_scale));
                 frame.fill_text(canvas::Text {
                     content: marker.title.chars().take(24).collect(),
-                    position: Point::new(label_pos.x + 5.0 * z, label_pos.y + 3.0 * z),
+                    position: Point::new(label_pos.x + 5.0 * ui_scale, label_pos.y + 3.0 * ui_scale),
                     color: pal_text(),
-                    size: iced::Pixels(11.0 * z),
+                    size: iced::Pixels(11.0 * ui_scale),
                     ..canvas::Text::default()
                 });
             }
         }
 
         vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, state: &MapCanvasState, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        let Some(p) = cursor.position_in(bounds) else { return mouse::Interaction::default(); };
+        if state.pan_active { return mouse::Interaction::Grabbing; }
+        if self.drawing_mode || self.placing || self.linking { return mouse::Interaction::Crosshair; }
+        let model = Point::new((p.x-self.offset.0)/self.zoom, (p.y-self.offset.1)/self.zoom);
+        if self.map.markers.iter().any(|m| marker_contains(m, model, self.zoom)) || self.route_at(model).is_some() { mouse::Interaction::Pointer }
+        else { mouse::Interaction::Grab }
+    }
+}
+
+impl MapCanvas<'_> {
+    fn groups(&self) -> Vec<Vec<usize>> {
+        if self.linking { Vec::new() } else { map_cluster_groups(self.map,self.zoom,self.selected) }
+    }
+    fn route_at(&self, p: Point) -> Option<&str> {
+        self.map.connections.iter().rev().find_map(|route| {
+            let a = self.map.marker(route.get("source_id")?.as_str()?)?;
+            let b = self.map.marker(route.get("target_id")?.as_str()?)?;
+            let distance = point_segment_distance(p,Point::new(a.x as f32,a.y as f32),Point::new(b.x as f32,b.y as f32));
+            if distance <= 8. / self.zoom { route.get("id")?.as_str() } else { None }
+        })
     }
 }
 
@@ -10834,10 +10796,10 @@ mod world_extra_json_tests {
     #[test]
     fn graph_anchor_point_uses_requested_card_edge() {
         let card = BoardCard { id: 1, board_id: 1, card_type: "scene".into(), title: "A".into(), content: String::new(), x: 10.0, y: 20.0, width: 400.0, height: 300.0, color: String::new(), linked_object_type: String::new(), linked_object_id: None, extra_json: "{}".into() };
-        assert_eq!(graph_anchor_point(&card, "top"), Point::new(110.0, 20.0));
-        assert_eq!(graph_anchor_point(&card, "bottom"), Point::new(110.0, 120.0));
-        assert_eq!(graph_anchor_point(&card, "left"), Point::new(10.0, 70.0));
-        assert_eq!(graph_anchor_point(&card, "right"), Point::new(210.0, 70.0));
+        assert_eq!(graph_anchor_point(&card, "top"), Point::new(210.0, 20.0));
+        assert_eq!(graph_anchor_point(&card, "bottom"), Point::new(210.0, 320.0));
+        assert_eq!(graph_anchor_point(&card, "left"), Point::new(10.0, 170.0));
+        assert_eq!(graph_anchor_point(&card, "right"), Point::new(410.0, 170.0));
     }
 
     #[test]

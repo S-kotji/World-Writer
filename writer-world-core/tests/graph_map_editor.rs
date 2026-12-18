@@ -1,92 +1,158 @@
-use writer_world_core::editor::{clamp_position, move_horizontal, TextPosition, TextSelection};
-use writer_world_core::map_model::{MapViewport, Point};
-use writer_world_core::story_graph::{StoryEdge, StoryGraph, StoryNode};
+//! Integration coverage for the actual editor, board storage and story snapshot APIs.
+//! Viewport geometry belongs to the desktop canvas (writer-world-app map_workspace tests).
+use writer_world_core::{
+    document::Document,
+    editor::{Editor, Position},
+    models::{BoardCard, BoardConnection, ConnectionSpec},
+    story_graph::{validate_story_flow, Level},
+    story_play::{PlaySession, PlayStatus},
+    ProjectDatabase,
+};
 
-fn node(id: i64) -> StoryNode { StoryNode { id, title: format!("Node {id}"), node_type: "event".into() } }
-fn edge(from: i64, to: i64) -> StoryEdge { StoryEdge { from, to, edge_type: "next".into(), label: String::new() } }
+fn pos(block: usize, offset: usize) -> Position {
+    Position { block, offset }
+}
 
-#[test]
-fn graph_rejects_duplicate_nodes_and_edges() {
-    let mut graph = StoryGraph::default();
-    graph.add_node(node(1)).unwrap();
-    assert!(graph.add_node(node(1)).is_err());
-    graph.add_node(node(2)).unwrap();
-    graph.add_edge(edge(1, 2)).unwrap();
-    assert!(graph.add_edge(edge(1, 2)).is_err());
+fn node(id: i64, kind: &str) -> BoardCard {
+    BoardCard {
+        id,
+        board_id: 1,
+        title: format!("Scene {id}"),
+        card_type: kind.into(),
+        ..BoardCard::default()
+    }
+}
+
+fn edge(id: i64, from: i64, to: i64) -> BoardConnection {
+    BoardConnection {
+        id,
+        board_id: 1,
+        source_card_id: from,
+        target_card_id: to,
+        connection_type: "next".into(),
+        ..BoardConnection::default()
+    }
+}
+
+fn project() -> (tempfile::TempDir, ProjectDatabase, i64) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(dir.path().join("board.nw")).unwrap();
+    let board_id = db.get_default_board().unwrap().unwrap().id;
+    (dir, db, board_id)
 }
 
 #[test]
-fn graph_rejects_edges_with_missing_endpoints() {
-    let mut graph = StoryGraph::default();
-    graph.add_node(node(1)).unwrap();
-    assert!(graph.add_edge(edge(1, 2)).is_err());
+fn rehearsal_rejects_duplicate_card_and_connection_ids() {
+    let first = node(1, "scene");
+    let last = node(2, "ending");
+    assert!(PlaySession::new(&[first.clone(), first.clone()], &[], &[], 1).is_err());
+    let a = edge(7, 1, 2);
+    assert!(PlaySession::new(&[first, last], &[a.clone(), a], &[], 1).is_err());
 }
 
 #[test]
-fn graph_finds_reachable_nodes_and_cycles() {
-    let mut graph = StoryGraph::default();
-    for id in 1..=3 { graph.add_node(node(id)).unwrap(); }
-    graph.add_edge(edge(1, 2)).unwrap();
-    graph.add_edge(edge(2, 3)).unwrap();
-    assert_eq!(graph.reachable_from(1), vec![1, 2, 3]);
-    assert!(!graph.has_cycle());
-    graph.add_edge(edge(3, 1)).unwrap();
-    assert!(graph.has_cycle());
+fn board_storage_rejects_edges_with_missing_endpoints() {
+    let (_dir, db, board_id) = project();
+    let first = db
+        .create_board_card(board_id, "A", "scene", 0., 0.)
+        .unwrap();
+    let missing = first + 100;
+    let spec = ConnectionSpec::default();
+    assert!(db
+        .create_board_connection(board_id, first, missing, &spec)
+        .is_err());
+    assert!(db
+        .create_board_connection(board_id, missing, first, &spec)
+        .is_err());
+    assert!(db.list_board_connections(board_id).unwrap().is_empty());
 }
 
 #[test]
-fn removing_graph_node_also_removes_its_edges() {
-    let mut graph = StoryGraph::default();
-    graph.add_node(node(1)).unwrap();
-    graph.add_node(node(2)).unwrap();
-    graph.add_edge(edge(1, 2)).unwrap();
-    assert!(graph.remove_node(1));
-    assert!(graph.edges.is_empty());
+fn story_validation_finds_a_reachable_chain_and_warns_about_a_closed_cycle() {
+    let mut cards = [node(1, "scene"), node(2, "scene"), node(3, "ending")];
+    let mut edges = vec![edge(1, 1, 2), edge(2, 2, 3)];
+    assert_eq!(PlaySession::starts(&cards, &edges), vec![1]);
+    let mut chain = PlaySession::new(&cards, &edges, &[], 1).unwrap();
+    for (id, exit) in [(1, 1), (2, 2)] {
+        assert_eq!(chain.frame().card_id, id);
+        chain.advance(exit).unwrap();
+    }
+    assert_eq!(chain.frame().card_id, 3);
+    assert_eq!(chain.frame().status, PlayStatus::Ending);
+    assert_eq!(
+        validate_story_flow(&cards, &edges, &[])[0].level,
+        Level::Success
+    );
+
+    cards[2].card_type = "scene".into();
+    edges.push(edge(3, 3, 1));
+    let findings = validate_story_flow(&cards, &edges, &[]);
+    assert!(findings
+        .iter()
+        .any(|f| f.level == Level::Warning && f.message.contains("начальной точки")));
+    // A completely closed board is still available for manual rehearsal.
+    let mut cycle = PlaySession::new(&cards, &edges, &[], 1).unwrap();
+    for exit in 1..=3 {
+        cycle.advance(exit).unwrap();
+    }
+    assert_eq!(cycle.frame().card_id, 1);
+    assert_eq!(cycle.frame().status, PlayStatus::Playing);
 }
 
 #[test]
-fn map_coordinate_transforms_are_inverses() {
-    let viewport = MapViewport { origin: Point { x: 100.0, y: 50.0 }, zoom: 2.0, width: 800.0, height: 600.0 };
-    let original = Point { x: 230.0, y: 140.0 };
-    let screen = viewport.map_to_screen(original);
-    let restored = viewport.screen_to_map(screen);
-    assert!((restored.x - original.x).abs() < 1e-9);
-    assert!((restored.y - original.y).abs() < 1e-9);
-}
-
-#[test]
-fn zoom_at_cursor_keeps_the_map_point_under_cursor_fixed() {
-    let mut viewport = MapViewport { origin: Point { x: 10.0, y: 20.0 }, zoom: 1.0, width: 800.0, height: 600.0 };
-    let cursor = Point { x: 240.0, y: 180.0 };
-    let before = viewport.screen_to_map(cursor);
-    viewport.zoom_at(cursor, 1.5);
-    let after = viewport.screen_to_map(cursor);
-    assert!((before.x - after.x).abs() < 1e-9);
-    assert!((before.y - after.y).abs() < 1e-9);
-}
-
-#[test]
-fn invalid_zoom_uses_a_safe_default() {
-    let viewport = MapViewport { zoom: f64::NAN, ..MapViewport::default() };
-    assert_eq!(viewport.valid_zoom(), 1.0);
+fn removing_board_card_also_removes_its_incoming_and_outgoing_connections() {
+    let (_dir, db, board_id) = project();
+    let create = |title| {
+        db.create_board_card(board_id, title, "scene", 0., 0.)
+            .unwrap()
+    };
+    let (a, b, c) = (create("A"), create("B"), create("C"));
+    let spec = ConnectionSpec::default();
+    for (from, to) in [(a, b), (b, c), (a, c)] {
+        db.create_board_connection(board_id, from, to, &spec)
+            .unwrap();
+    }
+    db.delete_board_card(b).unwrap();
+    let cards = db.list_board_cards(board_id).unwrap();
+    assert_eq!(
+        cards.iter().map(|card| card.id).collect::<Vec<_>>(),
+        vec![a, c]
+    );
+    let edges = db.list_board_connections(board_id).unwrap();
+    assert_eq!(edges.len(), 1);
+    assert_eq!((edges[0].source_card_id, edges[0].target_card_id), (a, c));
 }
 
 #[test]
 fn cursor_moves_across_paragraph_boundaries() {
-    let lengths = [3, 2];
-    assert_eq!(move_horizontal(TextPosition { paragraph: 0, offset: 3 }, true, &lengths), TextPosition { paragraph: 1, offset: 0 });
-    assert_eq!(move_horizontal(TextPosition { paragraph: 1, offset: 0 }, false, &lengths), TextPosition { paragraph: 0, offset: 3 });
+    let mut editor = Editor::new(Document::from_html("<p>Я🌍ё</p><p>Бы</p>"));
+    editor.set_cursor(pos(0, 3), false);
+    editor.move_right(false);
+    assert_eq!(editor.cursor(), pos(1, 0));
+    editor.move_left(false);
+    assert_eq!(editor.cursor(), pos(0, 3));
 }
 
 #[test]
 fn cursor_positions_are_clamped_to_document_bounds() {
-    assert_eq!(clamp_position(TextPosition { paragraph: 9, offset: 99 }, &[3, 2]), TextPosition { paragraph: 1, offset: 2 });
-    assert_eq!(clamp_position(TextPosition { paragraph: 0, offset: 10 }, &[]), TextPosition::default());
+    let mut editor = Editor::new(Document::from_html("<p>abc</p><p>до</p>"));
+    editor.set_cursor(pos(9, 99), false);
+    assert_eq!(editor.cursor(), pos(1, 2));
+
+    let mut empty = Editor::new(Document::empty());
+    empty.set_cursor(pos(0, 10), false);
+    assert_eq!(empty.cursor(), Position::default());
 }
 
 #[test]
 fn selection_reports_order_independently_of_drag_direction() {
-    let selection = TextSelection { anchor: TextPosition { paragraph: 1, offset: 2 }, focus: TextPosition { paragraph: 0, offset: 4 } };
-    assert_eq!(selection.ordered(), (TextPosition { paragraph: 0, offset: 4 }, TextPosition { paragraph: 1, offset: 2 }));
-    assert!(!selection.is_collapsed());
+    let mut editor = Editor::new(Document::from_html("<p>abcd</p><p>де</p>"));
+    let (start, end) = (pos(0, 4), pos(1, 2));
+    for (anchor, focus) in [(end, start), (start, end)] {
+        editor.set_cursor(anchor, false);
+        assert!(editor.selection_range().is_none());
+        editor.set_cursor(focus, true);
+        assert_eq!(editor.selection_range(), Some((start, end)));
+        assert_eq!(editor.cursor(), focus);
+    }
 }
