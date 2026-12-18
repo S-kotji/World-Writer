@@ -5,8 +5,6 @@ use writer_world_core::story_graph::{infer_connection_type, normalize_choice_opt
 
 const TITLE_INPUT: &str = "board-story-title";
 const ANSWER_INPUT: &str = "board-story-answer";
-const STORY_CARD_W: f64 = 248.;
-const STORY_CARD_H: f64 = 150.;
 
 #[derive(Default)]
 pub(super) struct BoardAuthor {
@@ -36,7 +34,7 @@ pub(super) fn quick_tab(backward: bool) -> Task<Message> {
 pub(super) fn leaves_inline_edit(message: &Message) -> bool {
     matches!(message,
         Message::GraphPress { .. } | Message::GraphBandStart { .. } | Message::GraphPortPress { .. }
-        | Message::EdgePress { .. } | Message::CtxOpen(_) | Message::OpenCardEdit
+        | Message::EdgePress { .. } | Message::GraphTerminalPort(_) | Message::CtxOpen(_) | Message::OpenCardEdit
         | Message::BoardAddCard(_) | Message::BoardPlayOpen | Message::BoardEdgeLabelOpen(_)
         | Message::Tool(Tool::FlowValidate | Tool::Graph | Tool::MapView)
         | Message::MenuItem(Tool::FlowValidate | Tool::Graph | Tool::MapView)
@@ -160,6 +158,7 @@ impl App {
         if !self.graph_view || self.board_preview.is_some() || !self.persist_board_quick() { return Task::none(); }
         if self.card_edit.is_some() && !self.persist_card_edit(true) { return Task::none(); }
         let Some(info) = story_node_type(kind) else { return Task::none(); };
+        let Some((card_w,card_h)) = new_story_dimensions(kind) else { return Task::none(); };
         if !matches!(kind, "scene" | "choice" | "ending") || (from.is_none() && !self.graph_cards.is_empty()) { return Task::none(); }
         let Some(project) = &self.project else { return Task::none(); };
         let Ok(Some(board)) = project.db.get_default_board() else { return Task::none(); };
@@ -203,15 +202,15 @@ impl App {
                 }
             }
             transition = Some((id, ConnectionSpec { connection_type: kind.into(), label, ..Default::default() }));
-            let slot = card.y + if kind == "choice" { (STORY_CARD_H + 44.) * outgoing.len() as f64 } else { 0. };
-            self.free_story_slot(card.x + card_size(card).width as f64 + 68., slot)
+            let slot = card.y + if kind == "choice" { 208. * outgoing.len() as f64 } else { 0. };
+            self.free_story_slot(card.x + card_size(card).width as f64 + 68., slot, card_w, card_h)
         } else {
             self.board_view_origin()
         };
         let result = (|| -> Result<(i64, Option<i64>), String> {
             let tx = project.db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
             let id = project.db.create_board_card(board.id, title, kind, pos.0, pos.1).map_err(|e| e.to_string())?;
-            project.db.update_board_card(id, &BoardCardPatch { width: Some(STORY_CARD_W), height: Some(STORY_CARD_H), color: Some(info.color.into()), ..Default::default() }).map_err(|e| e.to_string())?;
+            project.db.update_board_card(id, &BoardCardPatch { width: Some(card_w), height: Some(card_h), color: Some(info.color.into()), ..Default::default() }).map_err(|e| e.to_string())?;
             let edge = if let Some((source, spec)) = &transition {
                 Some(project.db.create_board_connection(board.id, *source, id, spec).map_err(|e| e.to_string())?)
             } else { None };
@@ -237,12 +236,12 @@ impl App {
         focus_quick_title()
     }
 
-    fn free_story_slot(&self, mut x: f64, y: f64) -> (f64,f64) {
+    fn free_story_slot(&self, mut x: f64, y: f64, card_w: f64, card_h: f64) -> (f64,f64) {
         loop {
             let right = self.graph_cards.iter().filter(|c| {
                 let s = card_size(c);
-                x < c.x + s.width as f64 + 24. && x + STORY_CARD_W + 24. > c.x &&
-                    y < c.y + s.height as f64 + 20. && y + STORY_CARD_H + 20. > c.y
+                x < c.x + s.width as f64 + 24. && x + card_w + 24. > c.x &&
+                    y < c.y + s.height as f64 + 20. && y + card_h + 20. > c.y
             }).map(|c|c.x + card_size(c).width as f64 + 42.).fold(x,f64::max);
             if right <= x { return (x,y); }
             x = right;

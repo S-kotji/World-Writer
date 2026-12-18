@@ -10,6 +10,8 @@ use serde_json::{json, Value};
 mod settings;
 mod board_workspace;
 mod board_journey;
+mod board_cards;
+use board_cards::new_story_dimensions;
 use board_journey::BoardAuthor;
 mod clipped_canvas;
 use clipped_canvas::{clipped_canvas, clipped_frame};
@@ -108,8 +110,6 @@ const NODE_W: f32 = 220.0;
 const NODE_H: f32 = 70.0;
 /// Минимальная высота карточки доски: шапка, текст, миниатюра и нижняя строка.
 const CARD_H: f32 = 140.0;
-/// Высота шапки карточки с типом.
-const CARD_HEADER: f32 = 30.0;
 // Значки из Python-версии (assets/icons), вшиты в программу.
 const ICON_BOLD: &[u8] = include_bytes!("../assets/icons/001-bold.svg");
 const ICON_ITALIC: &[u8] = include_bytes!("../assets/icons/002-italic.svg");
@@ -1183,6 +1183,7 @@ enum Message {
     GraphPanEnd,
     GraphZoomAt { x: f32, y: f32, factor: f32 },
     GraphPortPress { id: i64, anchor: &'static str },
+    GraphTerminalPort(i64),
     BoardFit,
     BoardMore,
     BoardQuickAdd { from: Option<i64>, kind: &'static str },
@@ -2426,6 +2427,10 @@ impl App {
             Message::BoardPlayExit => { self.board_preview = None; self.status = "Редактирование доски".into(); }
             Message::BoardChoiceLines(action) => {
                 if let Some(lines) = self.card_edit.as_mut().and_then(|edit| edit.choice_lines.as_mut()) { lines.perform(action); }
+            }
+            Message::GraphTerminalPort(id) => {
+                self.select_story_card(id,false);
+                self.status = "Вход финала · сюда можно подвести связь".into();
             }
             Message::GraphPortPress { id, anchor } => {
                 self.board_port_anchor = Some(anchor);
@@ -4548,7 +4553,10 @@ impl App {
         let (x, y) = self.board_free_position(self.board_view_origin());
         match project.db.create_board_card(board.id, title, key, x, y) {
             Ok(id) => {
+                let dimensions = new_story_dimensions(key);
                 let patch = BoardCardPatch {
+                    width: dimensions.map(|size|size.0),
+                    height: dimensions.map(|size|size.1),
                     color: info.map(|info| info.color.to_string()),
                     ..Default::default()
                 };
@@ -9131,6 +9139,12 @@ fn node_contains(card: &BoardCard, p: Point) -> bool {
 }
 
 impl<'a> GraphCanvas<'a> {
+    fn terminal_port(&self, id: i64, side: &str) -> bool {
+        self.cards.iter().any(|c|c.id == id && c.card_type == "ending") &&
+            self.edges.iter().any(|e| (e.target_card_id == id && normalize_graph_anchor(&e.target_anchor)==side) ||
+                (e.source_card_id == id && normalize_graph_anchor(&e.source_anchor)==side))
+    }
+
     /// Ближайшая связь к точке `m` (в координатах модели), если она проходит рядом.
     fn edge_at(&self, m: Point, z: f32) -> Option<i64> {
         let by_id: HashMap<i64, &BoardCard> = self.cards.iter().map(|c| (c.id, c)).collect();
@@ -9141,9 +9155,11 @@ impl<'a> GraphCanvas<'a> {
             let from = graph_anchor_point(a, &edge.source_anchor);
             let to = graph_anchor_point(b, &edge.target_anchor);
             let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0);
-            for step in 0..=32 {
+            let mut previous = from;
+            for step in 1..=32 {
                 let p = bezier_point(from, c1, c2, to, step as f32 / 32.0);
-                let d = (p.x - m.x).hypot(p.y - m.y);
+                let d = point_segment_distance(m, previous, p);
+                previous = p;
                 if d <= tolerance && best.map_or(true, |(bd, _)| d < bd) {
                     best = Some((d, edge.id));
                 }
@@ -9227,9 +9243,15 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     // Средняя кнопка мыши перемещает всё полотно, не меняя координаты узлов.
                     // Выход справа (круг на правом крае) тянет новую связь.
                     if let Some((id, anchor)) = board_port_at(self.cards, m, z) {
-                        let message = if self.link_mode { Message::GraphPress { id, dx: 0.0, dy: 0.0 } }
-                                      else { Message::GraphPortPress { id, anchor } };
-                        return (event::Status::Captured, Some(message));
+                        if self.link_mode {
+                            return (event::Status::Captured, Some(Message::GraphPress { id, dx: 0.0, dy: 0.0 }));
+                        }
+                        if self.cards.iter().any(|c|c.id==id && c.card_type!="ending") {
+                            return (event::Status::Captured, Some(Message::GraphPortPress { id, anchor }));
+                        }
+                        if self.terminal_port(id,anchor) {
+                            return (event::Status::Captured, Some(Message::GraphTerminalPort(id)));
+                        }
                     }
                     if let Some(card) = self.cards.iter().rev().find(|c| node_contains(c, m)) {
                         let message = Message::GraphPress {
@@ -9300,7 +9322,11 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 Some(_) => mouse::Interaction::Pointer, None => mouse::Interaction::Crosshair,
             };
         }
-        if self.link_mode || board_port_at(self.cards,m,self.zoom).is_some() { return mouse::Interaction::Crosshair; }
+        if self.link_mode { return mouse::Interaction::Crosshair; }
+        if let Some((id,side)) = board_port_at(self.cards,m,self.zoom) {
+            if self.terminal_port(id,side) { return mouse::Interaction::Pointer; }
+            if self.cards.iter().any(|c|c.id==id && c.card_type!="ending") { return mouse::Interaction::Crosshair; }
+        }
         if self.cards.iter().rev().any(|c|node_contains(c,m)) { return mouse::Interaction::Grab; }
         if self.edge_at(m,self.zoom).is_some() { return mouse::Interaction::Pointer; }
         mouse::Interaction::default()
@@ -9359,9 +9385,23 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                         _ => String::new(),
                     }
                 };
-                if !label.is_empty() {
+                if !label.is_empty() && (z >= 0.53 || edge.connection_type != "choice" || chosen) {
                     let mid = bezier_point(from, c1, c2, to, 0.5);
-                    let pill_w = (label.chars().count() as f32 * 6.2 + 14.0) * z;
+                    let mut half = 80.0*z;
+                    for attached in [*a,*b] {
+                        let top = attached.y as f32*z;
+                        let size = card_size(attached);
+                        if mid.y + 10.*z >= top && mid.y - 10.*z <= top + size.height*z {
+                            let left = attached.x as f32*z;
+                            let right = left + size.width*z;
+                            let gap = if mid.x < left { left-mid.x } else if mid.x > right { mid.x-right } else { 0. };
+                            half = half.min((gap - 3.*z).max(0.));
+                        }
+                    }
+                    let capacity = ((2.*half/z-14.)/6.5).floor() as usize;
+                    if capacity < 4 { continue; }
+                    let label = clip_chars(&label,capacity);
+                    let pill_w = (label.chars().count() as f32 * 6.5 + 14.0) * z;
                     let pill = Point::new(mid.x - pill_w * 0.5, mid.y - 9.0 * z);
                     let surface = if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x39) } else { Color::WHITE };
                     frame.fill(&rounded_rect(pill, Size::new(pill_w, 18.0 * z), 9.0 * z), surface);
@@ -9400,156 +9440,44 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             frame.fill(&arrow_head(c2,to,z), target_color);
         }
 
-        // Число связей у каждой карточки для нижней строки.
-        let mut degree: HashMap<i64, usize> = HashMap::new();
+        let mut outgoing: HashMap<i64, Vec<&BoardConnection>> = HashMap::new();
+        let mut anchors_used = HashSet::new();
         for edge in self.edges {
-            *degree.entry(edge.source_card_id).or_default() += 1;
-            *degree.entry(edge.target_card_id).or_default() += 1;
+            outgoing.entry(edge.source_card_id).or_default().push(edge);
+            anchors_used.insert((edge.source_card_id,normalize_graph_anchor(&edge.source_anchor)));
+            anchors_used.insert((edge.target_card_id,normalize_graph_anchor(&edge.target_anchor)));
         }
-
+        let pointer = cursor.position_in(bounds).map(|p|graph_screen_to_model(p,z,self.offset));
         for card in self.cards {
-            let origin = Point::new(card.x as f32 * z, card.y as f32 * z);
-            let raw = card_size(card);
-            let size = Size::new(raw.width * z, raw.height * z);
-            let accent = card_accent(card);
             let selected = self.multi.contains(&card.id);
             let is_target = hit.map(|h|h.0) == Some(card.id);
-            let radius = 10.0 * z;
-            let dark = is_dark();
-            let surface = if dark { Color::from_rgb8(0x2A, 0x30, 0x39) } else { Color::WHITE };
-            let muted = pal_muted();
-
-            // Мягкая двухслойная тень.
-            frame.fill(&rounded_rect(Point::new(origin.x, origin.y + 6.0 * z), size, radius), Color::from_rgba(0.0, 0.0, 0.0, 0.07));
-            frame.fill(&rounded_rect(Point::new(origin.x, origin.y + 2.5 * z), size, radius), Color::from_rgba(0.0, 0.0, 0.0, 0.10));
-
-            // Тело карточки и рамка: выбранная и цель связи — акцентная, остальные — тонкая.
-            let body = rounded_rect(origin, size, radius);
-            frame.fill(&body, surface);
-            let (outline, outline_w) = if is_target { (target_color, 3.0*z) } else if selected || self.port_from == Some(card.id) { (pal_accent(), 2.0 * z) } else { (pal_border(), 1.0 * z) };
-            frame.stroke(&body, canvas::Stroke::default().with_color(outline).with_width(outline_w));
-
-            // Новый дизайн: лёгкая тонированная шапка, цветная полоса сверху и точка типа.
-            frame.fill(&top_rounded_rect(origin, size.width, CARD_HEADER * z, radius), Color { a: 0.14, ..accent });
-            frame.fill_rectangle(Point::new(origin.x + radius, origin.y), Size::new(size.width - 2.0 * radius, 3.0 * z), accent);
-            frame.fill(&canvas::Path::circle(Point::new(origin.x + 14.0 * z, origin.y + 15.0 * z), 4.0 * z), accent);
-            let badge = story_node_type(&card.card_type).map_or(card.card_type.as_str(), |t| t.badge).to_uppercase();
-            frame.fill_text(canvas::Text {
-                content: badge,
-                position: Point::new(origin.x + 24.0 * z, origin.y + 9.5 * z),
-                color: pal_text(),
-                size: iced::Pixels((11.0 * z).max(10.0)),
-                font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
-                ..canvas::Text::default()
-            });
-
-            // Название — жирным, одной строкой с обрезкой.
-            let title_chars = ((raw.width - 20.0) / 8.2).max(8.0) as usize;
-            frame.fill_text(canvas::Text {
-                content: clip_chars(&card.title, title_chars),
-                position: Point::new(origin.x + 10.0 * z, origin.y + (CARD_HEADER + 9.0) * z),
-                color: pal_text(),
-                size: iced::Pixels((14.0 * z).max(11.0)),
-                font: iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::DEFAULT },
-                ..canvas::Text::default()
-            });
-
-            // Тело: миниатюра слева (если есть) и текст, перенесённый по словам.
-            let body_top = CARD_HEADER + 42.0;
-            let footer_top = raw.height - 24.0;
-            let mut text_x = 10.0;
-            if let Some((image, (image_w, image_h))) = self.image_handles.get(&card.id) {
-                let max = 64.0;
-                let factor = (max / (*image_w as f32).max(1.0)).min(max / (*image_h as f32).max(1.0));
-                let fitted = Size::new(*image_w as f32 * factor, *image_h as f32 * factor);
-                let thumb = Point::new(origin.x + 10.0 * z, origin.y + body_top * z);
-                frame.fill(&rounded_rect(thumb, Size::new(max * z, max * z), 6.0 * z), Color::from_rgba(0.0, 0.0, 0.0, 0.05));
-                frame.draw_image(
-                    Rectangle::new(
-                        Point::new(thumb.x + (max * z - fitted.width * z) * 0.5, thumb.y + (max * z - fitted.height * z) * 0.5),
-                        Size::new(fitted.width * z, fitted.height * z),
-                    ),
-                    image,
-                );
-                text_x = 84.0;
-            } else if card.card_type == "character" {
-                // Персонаж без картинки: круглый аватар с первой буквой имени.
-                let center = Point::new(origin.x + 42.0 * z, origin.y + (body_top + 28.0) * z);
-                frame.fill(&canvas::Path::circle(center, 28.0 * z), Color { a: 0.2, ..accent });
-                frame.fill_text(canvas::Text {
-                    content: card.title.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default(),
-                    position: center,
-                    color: accent,
-                    size: iced::Pixels(22.0 * z),
-                    horizontal_alignment: iced::alignment::Horizontal::Center,
-                    vertical_alignment: iced::alignment::Vertical::Center,
-                    ..canvas::Text::default()
-                });
-                text_x = 84.0;
-            }
-            let fields = visible_card_fields(card);
-            let line_chars = ((raw.width - text_x - 10.0) / 6.1).max(10.0) as usize;
-            let max_rows = (((footer_top - body_top - 6.0) / 15.0).floor().max(1.0)) as usize;
-            let body_lines: Vec<String> = if !fields.is_empty() {
-                fields.iter().map(|(label, value)| clip_chars(&format!("{label}: {value}"), line_chars)).collect()
-            } else if !card.content.trim().is_empty() {
-                wrap_chars(&card.content, line_chars, max_rows)
-            } else {
-                Vec::new()
-            };
-            if body_lines.is_empty() {
-                frame.fill_text(canvas::Text {
-                    content: "Нет описания".to_string(),
-                    position: Point::new(origin.x + text_x * z, origin.y + body_top * z),
-                    color: Color { a: 0.6, ..muted },
-                    size: iced::Pixels(11.0 * z),
-                    ..canvas::Text::default()
-                });
-            } else {
-                for (index, line) in body_lines.into_iter().take(max_rows).enumerate() {
-                    frame.fill_text(canvas::Text {
-                        content: line,
-                        position: Point::new(origin.x + text_x * z, origin.y + (body_top + index as f32 * 15.0) * z),
-                        color: muted,
-                        size: iced::Pixels(11.0 * z),
-                        ..canvas::Text::default()
-                    });
-                }
-            }
-
-            // Нижняя строка: разделитель, число связей и признак связи с «Миром».
-            frame.fill_rectangle(
-                Point::new(origin.x + 8.0 * z, origin.y + footer_top * z),
-                Size::new(size.width - 16.0 * z, 1.0 * z),
-                if dark { Color::from_rgb8(0x3A, 0x41, 0x4B) } else { Color::from_rgb8(0xE5, 0xE8, 0xEC) },
-            );
-            let links = degree.get(&card.id).copied().unwrap_or(0);
-            frame.fill_text(canvas::Text {
-                content: format!("связей: {links}"),
-                position: Point::new(origin.x + 10.0 * z, origin.y + (footer_top + 6.0) * z),
-                color: muted,
-                size: iced::Pixels(10.0 * z),
-                ..canvas::Text::default()
-            });
-            if card.linked_object_type == "world" && card.linked_object_id.is_some() {
-                frame.fill_text(canvas::Text {
-                    content: "● Мир".to_string(),
-                    position: Point::new(origin.x + size.width - 62.0 * z, origin.y + (footer_top + 6.0) * z),
-                    color: accent,
-                    size: iced::Pixels(10.0 * z),
-                    ..canvas::Text::default()
-                });
-            }
-
-            // Точки подключения по обеим сторонам: кольцо акцентного цвета на поверхности карточки.
+            let (outline, outline_w) = if is_target { (target_color, 3.0*z) }
+                else if selected || self.port_from == Some(card.id) { (pal_accent(), 2.2*z) }
+                else { (pal_border(), 1.0*z) };
+            let surface = board_cards::draw_card(&mut frame,card,z,outline,outline_w,
+                outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id));
+            let terminal = card.card_type == "ending";
+            let hovered_card = pointer.is_some_and(|p|node_contains(card,p));
             for side in ["top", "bottom", "left", "right"] {
                 let p = graph_anchor_point(card, side);
-                let hovered = cursor.position_in(bounds).map(|s|graph_screen_to_model(s,z,self.offset))
-                    .map_or(false, |m| (m.x-p.x).hypot(m.y-p.y)*z <= 10.0);
+                let hovered = pointer.is_some_and(|m| (m.x-p.x).hypot(m.y-p.y)*z <= 10.0);
                 let snapped = hit == Some((card.id,side));
-                let anchor = canvas::Path::circle(Point::new(p.x*z,p.y*z), if snapped || hovered { 6.5 } else { (4.4*z).clamp(2.8,7.0) });
-                frame.fill(&anchor, if snapped { target_color } else if hovered { pal_accent() } else { surface });
-                frame.stroke(&anchor, canvas::Stroke::default().with_color(if snapped { target_color } else { pal_accent() }).with_width(1.4));
+                let used = anchors_used.contains(&(card.id,side));
+                if !used && !snapped && !hovered && !hovered_card && !self.link_mode && self.port_from.is_none() {
+                    continue;
+                }
+                if terminal && !used && !snapped && !self.link_mode && self.port_from.is_none() { continue; }
+                let radius = if snapped || hovered { 6. } else { (4.*z).clamp(2.6,6.) };
+                let point = Point::new(p.x*z,p.y*z);
+                let fill = if snapped { target_color } else if hovered && !terminal { pal_accent() } else { surface };
+                let stroke = if snapped { target_color } else if hovered || selected { pal_accent() } else { pal_muted() };
+                if terminal {
+                    board_cards::terminal_port(&mut frame,point,radius,stroke,fill);
+                } else {
+                    let anchor=canvas::Path::circle(point,radius);
+                    frame.fill(&anchor,fill);
+                    frame.stroke(&anchor,canvas::Stroke::default().with_color(stroke).with_width(1.3));
+                }
             }
         }
 
