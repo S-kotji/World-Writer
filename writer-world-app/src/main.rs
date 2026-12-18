@@ -9166,6 +9166,40 @@ fn bezier_point(p0: Point, c1: Point, c2: Point, p3: Point, t: f32) -> Point {
     )
 }
 
+/// tiny-skia culls a stroked path before expanding its stroke width. A perfectly
+/// horizontal or vertical cubic consequently needs filled, nonzero geometry.
+fn flat_board_edge(from: Point, c1: Point, c2: Point, to: Point, width: f32) -> Option<Rectangle> {
+    let horizontal = [c1.y,c2.y,to.y].iter().all(|y| *y == from.y);
+    let vertical = [c1.x,c2.x,to.x].iter().all(|x| *x == from.x);
+    if !horizontal && !vertical { return None; }
+
+    // Use the same samples as hit-testing to preserve a collinear curve that
+    // doubles back (possible when both saved anchors are on the same side).
+    let axis = |p: Point| if horizontal { p.x } else { p.y };
+    let (lo, hi) = (0..=32).map(|i| axis(bezier_point(from,c1,c2,to,i as f32 / 32.)))
+        .fold((axis(from),axis(from)), |(lo,hi), val| (lo.min(val),hi.max(val)));
+    let length = hi - lo;
+    Some(if horizontal {
+        Rectangle::new(Point::new(lo,from.y-width/2.),Size::new(length,width))
+    } else {
+        Rectangle::new(Point::new(from.x-width/2.,lo),Size::new(width,length))
+    })
+}
+
+fn draw_board_edge(frame: &mut Frame, from: Point, c1: Point, c2: Point, to: Point, color: Color, width: f32) {
+    if let Some(rect) = flat_board_edge(from,c1,c2,to,width) {
+        if rect.width > 0. && rect.height > 0. {
+            frame.fill(&canvas::Path::rectangle(rect.position(),rect.size()),color);
+        }
+    } else {
+        let path = canvas::Path::new(|builder| {
+            builder.move_to(from);
+            builder.bezier_curve_to(c1,c2,to);
+        });
+        frame.stroke(&path,canvas::Stroke::default().with_color(color).with_width(width));
+    }
+}
+
 impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
     type State = ();
 
@@ -9312,11 +9346,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 let base_color = if edge.connection_type == "choice" { if is_dark() { hex(0xCEA3EE) } else { hex(0x714395) } } else { pal_muted() };
                 let edge_color = if touches { pal_accent() } else { base_color };
                 let width = if chosen { 3.2 * z } else if touches { 2.4 * z } else { 1.6 * z };
-                let curve = canvas::Path::new(|builder| {
-                    builder.move_to(from);
-                    builder.bezier_curve_to(c1, c2, to);
-                });
-                frame.stroke(&curve, canvas::Stroke::default().with_color(edge_color).with_width(width));
+                draw_board_edge(&mut frame,from,c1,c2,to,edge_color,width);
                 frame.fill(&arrow_head(c2, to, z), edge_color);
                 // Подпись связи: своя или по типу (Да / Нет / Вариант), на плашке посреди кривой.
                 let label = if !edge.label.trim().is_empty() {
@@ -9366,8 +9396,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             let from = Point::new(from.x*z, from.y*z);
             let to = Point::new(to.x*z, to.y*z);
             let (c1,c2) = edge_curve_for_anchors(from, to, sa, ta, 40.0*z);
-            let path = canvas::Path::new(|p| {p.move_to(from); p.bezier_curve_to(c1,c2,to);});
-            frame.stroke(&path, canvas::Stroke::default().with_color(target_color).with_width(2.4*z));
+            draw_board_edge(&mut frame,from,c1,c2,to,target_color,2.4*z);
             frame.fill(&arrow_head(c2,to,z), target_color);
         }
 
@@ -10848,6 +10877,18 @@ mod world_extra_json_tests {
         assert_eq!(graph_anchor_point(&card, "bottom"), Point::new(210.0, 320.0));
         assert_eq!(graph_anchor_point(&card, "left"), Point::new(10.0, 170.0));
         assert_eq!(graph_anchor_point(&card, "right"), Point::new(410.0, 170.0));
+    }
+
+    #[test]
+    fn perfectly_aligned_board_edges_have_filled_geometry_on_both_axes() {
+        let p = Point::new;
+        let h = flat_board_edge(p(50.,40.),p(85.,40.),p(100.,40.),p(130.,40.),2.).unwrap();
+        assert_eq!(h, Rectangle::new(p(50.,39.),Size::new(80.,2.)));
+        let v = flat_board_edge(p(50.,140.),p(50.,100.),p(50.,60.),p(50.,20.),2.).unwrap();
+        assert_eq!(v, Rectangle::new(p(49.,20.),Size::new(2.,120.)));
+        let overshooting = flat_board_edge(p(50.,40.),p(160.,40.),p(160.,40.),p(90.,40.),2.).unwrap();
+        assert!(overshooting.x + overshooting.width > 130.);
+        assert!(flat_board_edge(p(50.,40.),p(85.,40.),p(100.,60.),p(130.,60.),2.).is_none());
     }
 
     #[test]
