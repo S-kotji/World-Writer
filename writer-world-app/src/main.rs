@@ -9464,6 +9464,15 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                     let label = clip_chars(&label,capacity);
                     let pill_w = (label.chars().count() as f32 * 6.5 + 14.0) * z;
                     let pill = Point::new(mid.x - pill_w * 0.5, mid.y - 9.0 * z);
+                    // TinySkia composites Canvas text above shapes, even above a card
+                    // painted later. Do not send an occluded pill or its label at all.
+                    let pill_bounds = Rectangle::new(pill,Size::new(pill_w,18.*z));
+                    if self.cards.iter().any(|card| {
+                        let size=card_size(card);
+                        let card_bounds=Rectangle::new(
+                            Point::new(card.x as f32*z,card.y as f32*z),Size::new(size.width*z,size.height*z));
+                        pill_bounds.intersects(&card_bounds)
+                    }) { continue; }
                     let surface = if is_dark() { Color::from_rgb8(0x2A, 0x30, 0x39) } else { Color::WHITE };
                     frame.fill(&rounded_rect(pill, Size::new(pill_w, 18.0 * z), 9.0 * z), surface);
                     frame.stroke(

@@ -145,7 +145,7 @@ pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src
     Ok((kind,label))
 }
 
-fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->String {
+pub(super) fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->String {
     if !edge.label.trim().is_empty() { return edge.label.trim().into(); }
     let title=target.title.trim();
     let title=if title.is_empty() {story_node_type(&target.card_type).map_or("Карточка",|t|t.title)} else {title};
@@ -499,6 +499,28 @@ mod tests {
         db.create_board_connection(b,c,e,&Default::default()).unwrap();
         a.load_graph();
         assert!(link_candidate(&a.graph_cards,&a.graph_edges,c,e).is_err());
+    }
+
+    #[test]
+    fn dropping_from_legacy_choice_does_not_reuse_an_answer_named_by_its_destination() {
+        let (_d,mut a,b)=app();
+        let db=&a.project.as_ref().unwrap().db;
+        let c=db.create_board_card(b,"Выбор","choice",0.,0.).unwrap();
+        let e=db.create_board_card(b,"Мост","ending",600.,0.).unwrap();
+        db.update_board_card(c,&BoardCardPatch{extra_json:Some(json!({"choice_options":["Мост"],"старое":true}).to_string()),..Default::default()}).unwrap();
+        let old=db.create_board_connection(b,c,e,&Default::default()).unwrap();
+        a.load_graph();
+        run(&mut a,Message::GraphPortPress{id:c,anchor:"bottom"});
+        run(&mut a,Message::GraphMove{x:170.,y:390.});
+        run(&mut a,Message::GraphDrop{x:170.,y:390.});
+        run(&mut a,Message::GraphCableSpawn("ending"));
+        assert_eq!(a.graph_edges.len(),2);
+        let edge=a.graph_edges.iter().find(|x|x.id!=old).unwrap();
+        assert_eq!(edge.label,"Ответ 1");
+        assert!(a.graph_edges.iter().find(|x|x.id==old).unwrap().label.is_empty());
+        let meta=card_field_values(&a.graph_cards[0].extra_json);
+        assert_eq!(meta.get("choice_options"),Some(&json!(["Мост","Ответ 1"])));
+        assert_eq!(meta.get("старое"),Some(&json!(true)));
     }
 
     #[test]

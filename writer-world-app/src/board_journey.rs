@@ -199,9 +199,10 @@ impl App {
                 let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
                 let answer_taken = |name: &str| outgoing.iter().any(|e| {
                     let target = self.graph_cards.iter().find(|c| c.id == e.target_card_id);
-                    same_answer(answer_text(e,target),name)
+                    target.map_or_else(||same_answer(&e.label,name),
+                        |destination|same_answer(&board_workspace::effective_choice_label(e,destination),name))
                 });
-                if let Some(option) = options.iter().find(|o| !outgoing.iter().any(|e| same_answer(&e.label, o))) {
+                if let Some(option) = options.iter().find(|o| !answer_taken(o)) {
                     label = option.clone();
                 } else {
                     label = (1..).map(|i| format!("Ответ {i}")).find(|name| {
