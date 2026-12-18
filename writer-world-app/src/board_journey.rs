@@ -6,6 +6,16 @@ use writer_world_core::story_graph::{infer_connection_type, normalize_choice_opt
 const TITLE_INPUT: &str = "board-story-title";
 const ANSWER_INPUT: &str = "board-story-answer";
 
+/// Actions hit directly on a card, distinct from dragging its body or a port.
+#[derive(Clone, Debug)]
+pub(super) enum BoardInlineAction {
+    OpenSceneText,
+    RehearseEnding,
+    FollowChoice(String),
+    FollowChoiceEdge(i64),
+}
+
+
 #[derive(Default)]
 pub(super) struct BoardAuthor {
     pub more: bool,
@@ -56,6 +66,55 @@ fn story_hint<'a>(hint: impl ToString) -> iced::widget::Text<'a> {
 
 fn same_answer(x: &str, y: &str) -> bool {
     x.trim().to_lowercase() == y.trim().to_lowercase()
+}
+
+/// Existing routes can come from older editors using an ordinary arrow with a
+/// title-derived label. Do not silently rebind or duplicate those routes.
+fn named_choice_routes<'a>(
+    cards: &'a [BoardCard], edges: &'a [BoardConnection],
+    source: &'a BoardCard, label: &'a str,
+) -> impl Iterator<Item = (i64, i64)> + 'a {
+    edges.iter().filter_map(move |edge| {
+        if edge.source_card_id != source.id || edge.board_id != source.board_id { return None; }
+        let target = cards.iter().find(|c| c.id == edge.target_card_id && c.board_id == edge.board_id
+            && story_node_type(&c.card_type).is_some())?;
+        same_answer(&board_workspace::effective_choice_label(edge, target), label)
+            .then_some((edge.id, target.id))
+    })
+}
+
+/// Resolve an unlinked row using the exact spelling already stored in the list.
+fn unbound_choice(
+    cards: &[BoardCard], edges: &[BoardConnection], source: i64, label: &str,
+) -> Result<String, String> {
+    let source = cards.iter().find(|c| c.id == source && c.card_type == "choice")
+        .ok_or("Исходный выбор больше не существует")?;
+    if named_choice_routes(cards, edges, source, label).next().is_some() {
+        return Err("У этого ответа уже есть продолжение. Откройте его по ответу.".into());
+    }
+    let data = card_field_values(&source.extra_json);
+    normalize_choice_options(data.get("choice_options").unwrap_or(&Value::Null))
+        .into_iter().find(|option| same_answer(option, label))
+        .ok_or_else(|| "Ответ изменён или удалён. Начните связь заново.".into())
+}
+
+pub(super) fn choice_link_allowed(
+    cards: &[BoardCard], edges: &[BoardConnection], source: i64, target: i64, label: &str,
+) -> Result<(), String> {
+    named_choice_label(cards,edges,source,target,label).map(|_| ())
+}
+
+fn named_choice_label(
+    cards: &[BoardCard], edges: &[BoardConnection], source: i64, target: i64, label: &str,
+) -> Result<String, String> {
+    let source_card = cards.iter().find(|c| c.id == source).ok_or("Исходная карточка не найдена")?;
+    if source == target { return Err("Карточку нельзя соединить с собой".into()); }
+    if !cards.iter().any(|c| c.id == target && c.board_id == source_card.board_id
+        && story_node_type(&c.card_type).is_some())
+    {
+        return Err("Выберите сюжетную карточку этой доски".into());
+    }
+    unbound_choice(cards, edges, source, label)
 }
 
 /// Preserve other JSON keys and the old choice-options representation. A declared
@@ -154,13 +213,128 @@ impl App {
         Task::none()
     }
 
+    pub(super) fn run_board_inline_action(&mut self, card_id: i64, action: BoardInlineAction) -> Task<Message> {
+        if !self.graph_view || self.project.is_none() || self.board_preview.is_some() {
+            return Task::none();
+        }
+        if self.edge_edit.is_some() || self.vars_open || self.dialogue_import_open {
+            self.status = "Сначала завершите редактирование в открытой панели".into();
+            return Task::none();
+        }
+        if matches!(action, BoardInlineAction::OpenSceneText)
+            && self.card_edit.as_ref().is_some_and(|edit|edit.id == card_id)
+        {
+            return Task::none();
+        }
+        if !self.persist_board_quick() { return Task::none(); }
+        if !self.finish_board_inline_text_edit() { return Task::none(); }
+        let Some(card) = self.graph_cards.iter().find(|c|c.id == card_id) else { return Task::none(); };
+        match action {
+            BoardInlineAction::OpenSceneText => {
+                self.cancel_board_link();
+                self.select_story_card(card_id, false);
+                self.open_card_edit();
+            }
+            BoardInlineAction::RehearseEnding if card.card_type == "ending" => {
+                self.cancel_board_link();
+                self.start_board_preview(card_id);
+            }
+            BoardInlineAction::FollowChoice(label) if card.card_type == "choice" => {
+                let mut routes = named_choice_routes(&self.graph_cards, &self.graph_edges, card, &label);
+                let first = routes.next();
+                let ambiguous = routes.next().is_some();
+                drop(routes);
+                match (first,ambiguous) {
+                    (Some((_,target)), false) => self.reveal_choice_destination(card_id,target),
+                    (Some(_), true) => self.status = "У ответа несколько старых связей. Откройте нужную стрелку на доске.".into(),
+                    _ => self.status = "У ответа пока нет продолжения".into(),
+                }
+            }
+            BoardInlineAction::FollowChoiceEdge(edge_id) if card.card_type == "choice" => {
+                let target = self.story_outgoing(card_id).find(|e|e.id == edge_id && e.board_id == card.board_id).map(|e|e.target_card_id);
+                if let Some(target) = target { self.reveal_choice_destination(card_id,target); }
+                else { self.status = "Связь больше не существует".into(); }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn finish_board_inline_text_edit(&mut self) -> bool {
+        if self.card_edit.is_some() {
+            if self.card_dirty_since.is_some() && !self.persist_card_edit(true) { return false; }
+            self.card_edit = None;
+        }
+        true
+    }
+
+    fn reveal_choice_destination(&mut self, source: i64, target: i64) {
+        self.cancel_board_link();
+        self.select_story_card(target,false);
+        self.reveal_story_card(target,Some(source));
+        self.status = "Открыто продолжение ответа".into();
+    }
+
+    /// The gesture already chose an answer. Persist it as-is, not the next
+    /// free answer. Re-read inside the transaction so a stale picker cannot
+    /// overwrite a route or bind an answer removed by another writer.
+    pub(super) fn drop_named_choice(
+        &mut self, source: i64, label: &str, target: i64,
+        source_anchor: Option<&'static str>, target_anchor: Option<&'static str>,
+    ) {
+        if !self.graph_view || self.board_preview.is_some() || !self.persist_board_quick() { return; }
+        if !self.finish_board_inline_text_edit() { return; }
+        let Some(project) = &self.project else { return; };
+        let result = (|| -> Result<i64,String> {
+            let tx = project.db.connection().unchecked_transaction().map_err(|e|e.to_string())?;
+            let board = project.db.get_default_board().map_err(|e|e.to_string())?
+                .ok_or("Активная доска не найдена")?;
+            let cards = project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
+            let edges = project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
+            let label = named_choice_label(&cards,&edges,source,target,label)?;
+            let a = cards.iter().find(|c| c.id == source).ok_or("Выбор не найден")?;
+            let b = cards.iter().find(|c| c.id == target).ok_or("Цель не найдена")?;
+            let (default_source,default_target) = graph_anchor_pair(a,b);
+            let edge = project.db.create_board_connection(board.id,source,target,&ConnectionSpec {
+                connection_type: "choice".into(), label,
+                source_anchor: source_anchor.unwrap_or(default_source).into(),
+                target_anchor: target_anchor.unwrap_or(default_target).into(),
+            }).map_err(|e|e.to_string())?;
+            tx.commit().map_err(|e|e.to_string())?;
+            Ok(edge)
+        })();
+        match result {
+            Ok(id) => {
+                self.cancel_board_link();
+                self.board_multi.clear();
+                self.selected=None;
+                self.selected_edge=Some(id);
+                self.load_graph();
+                self.status="Ответ соединён с продолжением".into();
+            }
+            Err(error) => self.status=format!("Не удалось соединить ответ: {error}"),
+        }
+    }
+
+    pub(super) fn create_named_choice_with_drop(
+        &mut self, menu: BoardCableMenu, kind: &'static str, label: &str,
+    ) -> Task<Message> {
+        self.create_story_step_impl(Some(menu.from),kind,Some(menu),Some(label))
+    }
+
     pub(super) fn create_story_step(&mut self, from: Option<i64>, kind: &'static str) -> Task<Message> {
         self.create_story_step_with_drop(from,kind,None)
     }
 
     pub(super) fn create_story_step_with_drop(&mut self, from:Option<i64>,kind:&'static str, drop:Option<BoardCableMenu>) -> Task<Message> {
+        self.create_story_step_impl(from,kind,drop,None)
+    }
+
+    fn create_story_step_impl(&mut self, from:Option<i64>,kind:&'static str, drop:Option<BoardCableMenu>, named_choice:Option<&str>) -> Task<Message> {
         if !self.graph_view || self.board_preview.is_some() || !self.persist_board_quick() { return Task::none(); }
-        if self.card_edit.is_some() && !self.persist_card_edit(true) { return Task::none(); }
+        if named_choice.is_some() {
+            if !self.finish_board_inline_text_edit() { return Task::none(); }
+        } else if self.card_edit.is_some() && !self.persist_card_edit(true) { return Task::none(); }
         let Some(info) = story_node_type(kind) else { return Task::none(); };
         let Some((card_w,card_h)) = new_story_dimensions(kind) else { return Task::none(); };
         if !matches!(kind, "scene" | "choice" | "ending") || (from.is_none() && !self.graph_cards.is_empty()) { return Task::none(); }
@@ -194,7 +368,12 @@ impl App {
                 return Task::none();
             }
             let mut label = String::new();
-            if kind == "choice" {
+            if let Some(answer) = named_choice {
+                match unbound_choice(&self.graph_cards,&self.graph_edges,id,answer) {
+                    Ok(answer) => label=answer,
+                    Err(error) => { self.status=error; return Task::none(); }
+                }
+            } else if kind == "choice" {
                 let mut values = card_field_values(&card.extra_json);
                 let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
                 let answer_taken = |name: &str| outgoing.iter().any(|e| {
@@ -231,6 +410,13 @@ impl App {
         };
         let result = (|| -> Result<(i64, Option<i64>), String> {
             let tx = project.db.connection().unchecked_transaction().map_err(|e| e.to_string())?;
+            if let (Some(answer),Some((source,spec))) = (named_choice,transition.as_ref()) {
+                let cards = project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
+                let edges = project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
+                if unbound_choice(&cards,&edges,*source,answer)? != spec.label {
+                    return Err("Ответ изменился. Начните связь заново.".into());
+                }
+            }
             let id = project.db.create_board_card(board.id, title, kind, pos.0, pos.1).map_err(|e| e.to_string())?;
             project.db.update_board_card(id, &BoardCardPatch { width: Some(card_w), height: Some(card_h), color: Some(info.color.into()), ..Default::default() }).map_err(|e| e.to_string())?;
             let edge = if let Some((source, spec)) = &transition {
@@ -569,5 +755,108 @@ mod tests {
         let meta=card_field_values(&app.graph_cards[0].extra_json);
         assert_eq!(meta.get("choice_options").and_then(Value::as_str),Some("В архив\r\nДомой"));
         assert_eq!(meta.get("unknown"),Some(&json!({"v":2})));
+    }
+
+    fn test_rows(app:&mut App, board:i64, raw:&str) -> (i64,i64,i64) {
+        let db=&app.project.as_ref().unwrap().db;
+        let choice=db.create_board_card(board,"Развилка","choice",10.,120.).unwrap();
+        let a=db.create_board_card(board,"Мост","scene",450.,120.).unwrap();
+        let b=db.create_board_card(board,"Финал","ending",450.,390.).unwrap();
+        db.update_board_card(choice,&BoardCardPatch{extra_json:Some(raw.to_owned()),..Default::default()}).unwrap();
+        app.load_graph();
+        (choice,a,b)
+    }
+
+    #[test]
+    fn named_drop_uses_clicked_row_not_first_unconnected_row_and_keeps_old_geometry() {
+        let (dir,mut app,b)=fixture();
+        let raw=r#"{"choice_options":"Первый\r\nМост\r\nТретий","foreign":{"keep":17}}"#;
+        let (source,target,other)=test_rows(&mut app,b,raw);
+        let db=&app.project.as_ref().unwrap().db;
+        let old=db.create_board_connection(b,source,target,&ConnectionSpec {
+            source_anchor:"низ".into(),target_anchor:"верх".into(),..Default::default()
+        }).unwrap();
+        app.load_graph();
+        let previous=app.graph_edges[0].clone();
+        assert!(choice_link_allowed(&app.graph_cards,&app.graph_edges,source,target,"Мост").is_err());
+        assert!(choice_link_allowed(&app.graph_cards,&app.graph_edges,source,other,"Не было").is_err());
+        assert!(choice_link_allowed(&app.graph_cards,&app.graph_edges,source,target,"Третий").is_ok());
+        app.drop_named_choice(source,"  ТРЕТИЙ ",target,Some("choice-right"),Some("left"));
+        assert_eq!(app.graph_edges.len(),2);
+        let edge=app.graph_edges[1].clone();
+        assert_eq!((edge.source_card_id,edge.target_card_id,edge.label.as_str(),edge.source_anchor.as_str()),
+            (source,target,"Третий","choice-right"));
+        assert_eq!(app.graph_edges[0],previous);
+        app.drop_named_choice(source,"Третий",other,Some("choice-right"),Some("left"));
+        assert_eq!(app.graph_edges.len(),2);
+        assert!(app.status.contains("уже есть"));
+        let _=app.run_board_inline_action(source,BoardInlineAction::FollowChoiceEdge(old));
+        assert_eq!(app.selected,Some(target));
+        let _=app.run_board_inline_action(source,BoardInlineAction::FollowChoice("Третий".into()));
+        assert_eq!(app.selected,Some(target));
+        let db=ProjectDatabase::open(dir.path().join("История.nw")).unwrap();
+        assert_eq!(db.list_board_cards(b).unwrap()[0].extra_json,raw);
+        let saved=db.list_board_connections(b).unwrap();
+        assert_eq!(saved,vec![previous,edge]);
+        assert_eq!(normalize_graph_anchor(&saved[1].source_anchor),"right");
+    }
+
+    #[test]
+    fn named_picker_rolls_back_on_insert_failure_rechecks_stale_rows_and_can_retry() {
+        let (_,mut app,b)=fixture();
+        let raw=r#"{"choice_options":["Остаться","Уйти","Спросить"],"future":19}"#;
+        let (source,target,_)=test_rows(&mut app,b,raw);
+        let menu=BoardCableMenu { from:source,board_id:b,source_anchor:"choice-right",target_anchor:"left",drop:Point::new(950.,720.) };
+        app.board_cable_menu=Some(menu);
+        app.project.as_ref().unwrap().db.connection().execute_batch("CREATE TRIGGER reject_named BEFORE INSERT ON board_connections BEGIN SELECT RAISE(ABORT,'no'); END;").unwrap();
+        let _=app.create_named_choice_with_drop(menu,"ending","Уйти");
+        assert!(app.status.contains("Не удалось добавить"));
+        let db=&app.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(b).unwrap().len(),3);
+        assert!(db.list_board_connections(b).unwrap().is_empty());
+        assert!(app.board_cable_menu.is_some());
+        db.connection().execute_batch("DROP TRIGGER reject_named").unwrap();
+        // Simulate older cache, not older storage: another author just bound "Уйти".
+        db.create_board_connection(b,source,target,&ConnectionSpec { label:"Уйти".into(),..Default::default() }).unwrap();
+        let _=app.create_named_choice_with_drop(menu,"ending","Уйти");
+        assert!(app.status.contains("уже есть"));
+        let db=&app.project.as_ref().unwrap().db;
+        assert_eq!(db.list_board_cards(b).unwrap().len(),3);
+        assert_eq!(db.list_board_connections(b).unwrap().len(),1);
+        assert!(app.board_cable_menu.is_some());
+        let _=app.create_named_choice_with_drop(menu,"ending","Спросить");
+        let db=&app.project.as_ref().unwrap().db;
+        let edges=db.list_board_connections(b).unwrap();
+        let cards=db.list_board_cards(b).unwrap();
+        assert_eq!((cards.len(),edges.len()),(4,2));
+        assert_eq!(cards[0].extra_json,raw);
+        assert_eq!((&edges[1].label[..],&edges[1].source_anchor[..]),("Спросить","choice-right"));
+        assert_eq!(graph_anchor_point(&cards[3],"left"),menu.drop);
+        assert!(app.board_cable_menu.is_none());
+    }
+
+    #[test]
+    fn card_actions_open_the_exact_legacy_route_and_rehearse_a_final_without_writes() {
+        let (_,mut app,b)=fixture();
+        let (source,first,last)=test_rows(&mut app,b,r#"{"choice_options":["Повтор"]}"#);
+        let db=&app.project.as_ref().unwrap().db;
+        let spec=ConnectionSpec { label:"Повтор".into(),..Default::default() };
+        db.create_board_connection(b,source,first,&spec).unwrap();
+        let exact=db.create_board_connection(b,source,last,&spec).unwrap();
+        db.update_board_card(last,&BoardCardPatch{extra_json:Some(r#"{"ending_result":"Конец","future":["оставить"]}"#.into()),..Default::default()}).unwrap();
+        app.load_graph();
+        let count = |app:&App| app.project.as_ref().unwrap().db.connection().query_row::<i64,_,_>("SELECT total_changes()",[],|r|r.get(0)).unwrap();
+        let before=count(&app);
+        let _=app.run_board_inline_action(source,BoardInlineAction::FollowChoice("Повтор".into()));
+        assert!(app.status.contains("несколько"));
+        let _=app.run_board_inline_action(source,BoardInlineAction::FollowChoiceEdge(exact));
+        assert_eq!(app.selected,Some(last));
+        let _=app.run_board_inline_action(first,BoardInlineAction::OpenSceneText);
+        assert_eq!(app.card_edit.as_ref().map(|edit|edit.id),Some(first));
+        let _=app.run_board_inline_action(last,BoardInlineAction::RehearseEnding);
+        let Some(board_workspace::BoardPreview::Reading{session,..})=&app.board_preview else {panic!("expected a rehearsal");};
+        assert_eq!(session.frame().status,PlayStatus::Ending);
+        assert_eq!(session.frame().body,"Конец");
+        assert_eq!(count(&app),before);
     }
 }

@@ -29,7 +29,9 @@ pub(super) fn new_story_dimensions(kind: &str) -> Option<(f64, f64)> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Answer { title: String, has_path: bool }
+struct Answer { title: String, edge_id: Option<i64> }
+
+impl Answer { fn linked(&self) -> bool { self.edge_id.is_some() } }
 
 fn card_answers(
     card: &BoardCard, fields: &serde_json::Map<String, Value>,
@@ -48,17 +50,108 @@ fn card_answers(
                 _ => target_title.to_owned(),
             }
         };
-        Some((label,false))
+        Some((label,edge.id,false))
     }).collect();
     let mut answers: Vec<_> = normalize_choice_options(fields.get("choice_options").unwrap_or(&Value::Null))
         .into_iter().map(|title| {
-            let matching = labels.iter_mut().find(|(label,taken)| !*taken && label.to_lowercase() == title.to_lowercase());
-            let has_path = matching.is_some();
-            if let Some((_,taken)) = matching { *taken=true; }
-            Answer { title, has_path }
+            let matching = labels.iter_mut().find(|(label,_,taken)| !*taken && label.to_lowercase() == title.to_lowercase());
+            let edge_id = matching.map(|(_,id,taken)| { *taken=true; *id });
+            Answer { title, edge_id }
         }).collect();
-    answers.extend(labels.into_iter().filter(|(_,taken)| !taken).map(|(title,_)| Answer { title, has_path: true }));
+    answers.extend(labels.into_iter().filter(|(_,_,taken)| !taken).map(|(title,id,_)| Answer { title, edge_id: Some(id) }));
     answers
+}
+
+pub(super) const CHOICE_ROW_ANCHOR: &str = "choice-right";
+const CHOICE_TITLE_BOTTOM: f32=67.;
+const ROW_H: f32=22.;
+const ROW_STEP: f32=25.;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CardControl {
+    SceneText,
+    NoteText,
+    EndingTest,
+    Follow(i64),
+    ChoiceCable(String),
+}
+
+struct ChoiceRows {
+    rows: Vec<Answer>,
+    hidden: usize,
+}
+
+fn choice_rows(card:&BoardCard,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>) -> ChoiceRows {
+    let v=card_field_values(&card.extra_json);
+    let mut rows=card_answers(card,&v,outgoing,cards);
+    let capacity=((card_size(card).height-CHOICE_TITLE_BOTTOM-13.)/ROW_STEP).floor().max(1.) as usize;
+    let trim = if rows.len()>capacity && capacity>=3 {capacity-1} else {capacity};
+    let hidden=rows.len().saturating_sub(trim);
+    rows.truncate(trim);
+    ChoiceRows {rows,hidden}
+}
+
+fn local_at(card:&BoardCard,x:f32,y:f32) -> Point { Point::new(card.x as f32+x,card.y as f32+y) }
+fn row_top(i: usize) -> f32 { CHOICE_TITLE_BOTTOM + ROW_STEP*i as f32 }
+fn action_rect(card:&BoardCard) -> Rectangle {
+    let w=card_size(card).width;
+    Rectangle::new(local_at(card,12.,card_size(card).height-33.),Size::new((w-24.).min(156.),24.))
+}
+
+fn row_socket(card:&BoardCard,i:usize)->Point {
+    local_at(card,card_size(card).width,row_top(i)+ROW_H*0.5)
+}
+
+/// The same fixed model rows back the drawing, pointer actions and wire starts.
+pub(super) fn choice_wire_origin(card:&BoardCard,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>,
+    label:Option<&str>,edge_id:Option<i64>) -> Option<Point> {
+    if card.card_type!="choice" {return None;}
+    let choices=choice_rows(card,outgoing,cards);
+    let i=choices.rows.iter().position(|row| match edge_id {
+        Some(id)=>row.edge_id==Some(id),
+        None=>row.edge_id.is_none() && label.is_some_and(|s|s.trim().to_lowercase()==row.title.trim().to_lowercase()),
+    })?;
+    Some(row_socket(card,i))
+}
+
+fn row_has_physical_socket(row:&Answer,outgoing:&[&BoardConnection])->bool {
+    row.edge_id.is_none_or(|id|outgoing.iter().any(|e|e.id==id && e.source_anchor==CHOICE_ROW_ANCHOR))
+}
+
+pub(super) fn row_socket_near(card:&BoardCard,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>,m:Point,z:f32)->bool {
+    if card.card_type!="choice" || z<0.44 {return false;}
+    choice_rows(card,outgoing,cards).rows.iter().enumerate().any(|(i,row)| {
+        let p=row_socket(card,i);
+        row_has_physical_socket(row,outgoing) && (p.x-m.x).hypot(p.y-m.y)*z<11.
+    })
+}
+
+pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>) -> Option<CardControl> {
+    if z<0.44 { return None; }
+    match card.card_type.as_str() {
+        "scene" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::SceneText),
+        "note" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::NoteText),
+        "ending" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::EndingTest),
+        "choice" => {
+            let w=card_size(card).width;
+            let x=m.x-card.x as f32;
+            let y=m.y-card.y as f32;
+            let choices=choice_rows(card,outgoing,cards);
+            for (i,row) in choices.rows.iter().enumerate() {
+                let top=row_top(i);
+                let at_port=(x-w).abs()*z<=11. && (y-top-ROW_H*0.5).abs()<=ROW_H*0.48;
+                if at_port && row_has_physical_socket(row,outgoing) {
+                    return Some(if let Some(id)=row.edge_id {CardControl::Follow(id)} else {CardControl::ChoiceCable(row.title.clone())});
+                }
+                if z>=0.58 && x>=10. && x<=w-11. && y>=top && y<=top+ROW_H {
+                    if let Some(id)=row.edge_id {return Some(CardControl::Follow(id));}
+                    if x>=w-66. {return Some(CardControl::ChoiceCable(row.title.clone()));}
+                }
+            }
+            None
+        }
+        _=>None,
+    }
 }
 
 fn board_font(bold: bool) -> iced::Font {
@@ -198,9 +291,9 @@ impl CardPaint {
                     b.close();
                 })
             }
-            CardKind::Scene => canvas::Path::rectangle(self.point(0.,dy),self.scale(w,h)),
+            CardKind::Scene => rounded_rect(self.point(0.,dy),self.scale(w,h),7.*self.zoom),
             CardKind::Ending => rounded_rect(self.point(0.,dy),self.scale(w,h),16.*self.zoom),
-            CardKind::Choice => rounded_rect(self.point(0.,dy),self.scale(w,h),8.*self.zoom),
+            CardKind::Choice => rounded_rect(self.point(0.,dy),self.scale(w,h),5.*self.zoom),
             _ => rounded_rect(self.point(0.,dy),self.scale(w,h),5.*self.zoom),
         }
     }
@@ -226,163 +319,189 @@ fn aspect_fit(container: f32, w: u32, h: u32) -> Size {
 
 /// Outgoing transitions are already indexed per card, not scanned for every card.
 pub(super) fn draw_card(
-    frame: &mut Frame, card: &BoardCard, z: f32, outline: Color, outline_width: f32,
-    outgoing: &[&BoardConnection], cards: &HashMap<i64, &BoardCard>,
-    thumbnail: Option<&(ImageHandle, (u32, u32))>,
+    frame:&mut Frame, card:&BoardCard, z:f32, outline:Color, outline_width:f32,
+    outgoing:&[&BoardConnection], cards:&HashMap<i64,&BoardCard>,
+    thumbnail:Option<&(ImageHandle,(u32,u32))>, hover:Option<Point>, active_answer:Option<&str>,
 ) -> Color {
-    let p = CardPaint::new(card,z);
-    let kind = kind(card);
-    let (w,h) = (p.size.width,p.size.height);
-    let detailed = z >= 0.53;
-    let fields = card_field_values(&card.extra_json);
-    let field = |key| fields.get(key).and_then(Value::as_str).unwrap_or("").trim();
-    let content = card.content.trim();
-    let caption = story_node_type(&card.card_type).map_or(match card.card_type.as_str() {
+    let p=CardPaint::new(card,z);
+    let k=kind(card);
+    let (w,h)=(p.size.width,p.size.height);
+    let detailed=z>=0.58;
+    let dark=is_dark();
+    let film=if dark {hex(0x161C23)} else {hex(0x272D2A)};
+    let warm=if dark {hex(0x333632)} else {hex(0xF5F1DF)};
+    let studio=if dark {hex(0x293337)} else {hex(0xEDF1EC)};
+    let field_bed=if dark {hex(0x353F46)} else {hex(0xE2E9E1)};
+    let bright=if dark {hex(0xF5F4ED)} else {hex(0xFDFBF0)};
+    let values=card_field_values(&card.extra_json);
+    let field=|k|values.get(k).and_then(Value::as_str).unwrap_or("").trim();
+    let content=card.content.trim();
+    let caption=story_node_type(&card.card_type).map_or(match card.card_type.as_str() {
         "character"=>"ПЕРСОНАЖ", "location"=>"ЛОКАЦИЯ", "event"=>"СОБЫТИЕ", "item"=>"ПРЕДМЕТ",
         "organization"=>"ОРГАНИЗАЦИЯ", "craft"=>"КРАФТ", _=>"ЗАМЕТКА",
-    }, |typ| typ.badge);
-    let paper = if kind == CardKind::Ending { p.neutral } else { p.paper };
-    let body = p.shape(kind,0.);
-    frame.fill(&p.shape(kind,3.),Color::from_rgba(0.,0.,0.,0.12));
-    frame.fill(&body,paper);
-
-    match kind {
-        CardKind::Scene | CardKind::Note => {
-            let is_scene = kind == CardKind::Scene;
-            let x0 = if is_scene { 20. } else { 12. };
-            if is_scene {
-                // Dark film/page register stays distinguishable from a folded note in grayscale.
-                p.rect(frame,0.,0.,9.,h,p.head);
-                let mut y=12.;
-                while y+5. < h-7. { p.rect(frame,3.,y,3.,5.,p.paper); y+=17.; }
-            } else {
-                let triangle = canvas::Path::new(|b| {
-                    b.move_to(p.point(w-14.,0.)); b.line_to(p.point(w,14.)); b.line_to(p.point(w-14.,14.)); b.close();
-                });
-                frame.fill(&triangle,p.neutral);
-            }
-            let accent = Color { a: 0.72, ..card_accent(card) };
-            p.rect(frame,x0,12.,14.,3.,accent);
-            p.text(frame,caption,x0+20.,8.,w-x0-34.,10.,8.,p.muted,true);
-            let extra = p.heading(frame,title(card,if is_scene {"Сцена"} else {"Заметка"}),x0,27.,w-x0-12.,20.,
-                if detailed {2} else {1},p.ink);
-            p.rect(frame,x0,56.+extra,w-x0-12.,1.,p.line);
+    },|typ|typ.badge);
+    let surface=match k {CardKind::Scene=>film,CardKind::Choice=>studio,CardKind::Ending=>warm,CardKind::Note=>warm,_=>p.paper};
+    let body=p.shape(k,0.);
+    frame.fill(&p.shape(k,3.),Color::from_rgba(0.,0.,0.,0.15));
+    frame.fill(&body,surface);
+    let hover=hover.filter(|at|node_contains(card,*at) || (at.x-card.x as f32-w).abs()*z<=11.);
+    let hovered=|r:Rectangle| hover.is_some_and(|at|r.contains(at));
+    let local_action=|frame:&mut Frame,label:&str,button_ink:Color,base:Color,over:Color| {
+        if !detailed {return;}
+        let zone=action_rect(card);
+        let x=zone.x-card.x as f32;
+        let y=zone.y-card.y as f32;
+        p.round(frame,x,y,zone.width,zone.height,4.,if hovered(zone) {over} else {base});
+        p.text(frame,label,x+9.,y+4.,zone.width-28.,12.,9.,button_ink,true);
+        let cx=x+zone.width-15.; let cy=y+12.;
+        p.stripe(frame,&[(cx-2.,cy-3.),(cx+2.,cy),(cx-2.,cy+3.)],button_ink);
+    };
+    match k {
+        CardKind::Scene => {
+            // Film slate: matte border, frame counter, separate manuscript area.
+            p.text(frame,"СЦЕНА",14.,7.,w-82.,10.,8.,bright,true);
+            let take=format!("{:02}",card.id);
+            p.text(frame,&take,w-42.,7.,31.,10.,8.,bright,true);
+            let sheet_h=if detailed {h-65.} else {h-37.};
+            p.round(frame,9.,28.,w-18.,sheet_h.max(58.),3.,p.paper);
+            let preview_y=50.+p.heading(frame,title(card,"Новая сцена"),17.,35.,w-34.,18.,if detailed {2} else {1},p.ink);
+            let preview=if !field("scene_summary").is_empty() {field("scene_summary")}
+                else if !content.is_empty(){content}else{field("scene_goal")};
             if detailed {
-                let body_y=67.+extra;
-                let mut x = x0;
-                if let Some((image,(iw,ih))) = thumbnail {
-                    let fit = aspect_fit(52.,*iw,*ih);
-                    p.round(frame,x0,body_y,52.,52.,4.,p.neutral);
-                    frame.draw_image(Rectangle::new(p.point(x0+(52.-fit.width)*0.5,body_y+(52.-fit.height)*0.5),p.scale(fit.width,fit.height)),image);
-                    x += 61.;
+                let start=preview_y+11.;
+                let n=(((h-39.-start)/18.).floor() as usize).min(3);
+                let mut x=18.;
+                if let Some((image,(iw,ih)))=thumbnail {
+                    if h-37.-start>34. {
+                        let fit=aspect_fit(31.,*iw,*ih);
+                        frame.draw_image(Rectangle::new(p.point(17.,start+2.),p.scale(fit.width,fit.height)),image);
+                        x=53.;
+                    }
                 }
-                let preview = if !field("scene_summary").is_empty() { field("scene_summary") }
-                    else if !content.is_empty() { content }
-                    else if !field("scene_goal").is_empty() { field("scene_goal") }
-                    else { "" };
-                if !preview.is_empty() {
-                    let count = (((h-body_y-8.)/18.).floor() as usize).clamp(1,4);
-                    p.passage(frame,preview,x,body_y,w-x-13.,count);
-                } else if is_scene {
-                    p.rect(frame,x,body_y+14.,(w-x-18.)*0.84,1.,p.line);
-                    p.rect(frame,x,body_y+33.,(w-x-18.)*0.58,1.,p.line);
-                }
-                if card.linked_object_type == "world" && card.linked_object_id.is_some() {
-                    p.text(frame,"МИР",w-41.,h-19.,33.,9.,8.,p.muted,true);
-                }
+                if n>0 && !preview.is_empty(){p.passage(frame,preview,x,start,w-x-15.,n);}
+                else if h-44.>start {p.rect(frame,x,start+8.,(w-x-22.)*0.64,1.,p.line);}
+            } else {
+                p.rect(frame,17.,65.,(w-34.)*0.74,1.3,p.line);
+                p.rect(frame,17.,75.,(w-34.)*0.53,1.3,p.line);
             }
+            local_action(frame,"Текст сцены",bright,if dark{hex(0x333D45)}else{hex(0x3D4740)},hex(0x536758));
         }
         CardKind::Choice => {
-            let prompt = field("choice_prompt");
-            let title = title(card,"Выбор");
-            let extra_prompt = detailed && !prompt.is_empty() && prompt != title;
-            let title_font = 18.;
-            let title_max = if detailed && (!extra_prompt || h >= 170.) {2} else {1};
-            let title_rows = pixel_lines(title,(w-24.)*z,p.font_px(title_font,11.),true,title_max);
-            let title_extra = title_rows.len().saturating_sub(1) as f32 * 19.;
-            let header = (if extra_prompt { 71. } else {54.}) + title_extra;
-            frame.fill(&top_rounded_rect(p.origin,w*z,header*z,8.*z),p.head);
-            // Branch icon (three real strokes). Menu rows are not drag ports.
-            p.stripe(frame,&[(13.,17.),(20.,17.),(27.,11.)],p.head_ink);
-            p.stripe(frame,&[(20.,17.),(27.,23.)],p.head_ink);
-            p.text(frame,"ВЫБОР",36.,9.,w-53.,10.,8.,p.head_ink,true);
-            for (i,line) in title_rows.iter().enumerate() {
-                p.text(frame,line,12.,27.+i as f32*19.,w-24.,title_font,11.,p.head_ink,true);
-            }
-            if extra_prompt { p.text(frame,prompt,12.,51.+title_extra,w-24.,12.,9.,p.head_ink,false); }
-            let answers = card_answers(card,&fields,outgoing,cards);
-            if detailed {
-                let top = header+6.;
-                let capacity = (((h-top-8.)/23.).floor().max(1.)) as usize;
-                let visible = if answers.len() > capacity && capacity >= 3 { capacity-1 } else { capacity };
-                for (i,answer) in answers.iter().take(visible).enumerate() {
-                    let y = top + i as f32 * 23.;
-                    p.round(frame,9.,y,w-18.,20.,4.,p.neutral);
-                    if answer.has_path {
-                        p.round(frame,14.,y+4.,12.,12.,3.,p.head);
-                        p.text(frame,&(i+1).to_string(),16.6,y+4.4,16.,8.,7.,p.head_ink,true);
-                    } else {
-                        let mark=rounded_rect(p.point(14.,y+4.),p.scale(12.,12.),3.*z);
-                        frame.stroke(&mark,canvas::Stroke::default().with_color(p.muted).with_width((1.2*z).max(0.8)));
+            // The fan structure is made by three offset paper tabs, not by color badges.
+            p.rect(frame,0.,0.,w,5.,p.head);
+            p.stripe(frame,&[(13.,17.),(20.,17.),(27.,11.)],p.muted);
+            p.stripe(frame,&[(20.,17.),(27.,23.)],p.muted);
+            p.text(frame,"РАЗВИЛКА",36.,9.,w-50.,10.,8.,p.muted,true);
+            let name=title(card,"Что выбрать?");
+            let prompt=field("choice_prompt");
+            let second=detailed&&!prompt.is_empty()&&prompt!=name;
+            let _=p.heading(frame,name,12.,26.,w-24.,17.,if detailed&&!second {2} else {1},p.ink);
+            if second {p.text(frame,prompt,12.,47.,w-24.,11.,9.,p.muted,false);}
+            let list=choice_rows(card,outgoing,cards);
+            for (i,row) in list.rows.iter().enumerate() {
+                let top=row_top(i);
+                let indent=8.+(i as f32*2.).min(7.);
+                let socket=row_socket(card,i);
+                let hot=hover.is_some_and(|m| (m.y-socket.y).abs()<=ROW_H*0.5 &&
+                    m.x>=card.x as f32+indent && m.x<=card.x as f32+w+11./z);
+                let armed=active_answer.is_some_and(|label|label.trim()==row.title.trim());
+                let bed=if hot||armed {if dark {hex(0x4F6159)} else {hex(0xCFDDD1)}} else {field_bed};
+                p.round(frame,indent,top,w-indent-8.,ROW_H,3.,bed);
+                p.round(frame,indent+5.,top+4.,14.,14.,3.,p.head);
+                if detailed {
+                    p.text(frame,&(i+1).to_string(),indent+9.,top+4.4,11.,9.,7.,bright,true);
+                    p.text(frame,&row.title,indent+25.,top+3.,w-indent-if row.linked(){45.}else{94.},12.,9.,p.ink,true);
+                    if row.linked() {
+                        p.stripe(frame,&[(w-17.,top+7.),(w-13.,top+11.),(w-17.,top+15.)],p.muted);
                     }
-                    let right = if answer.has_path { 15. } else { 81. };
-                    p.text(frame,&answer.title,34.,y+2.,w-34.-right,13.,9.,p.ink,answer.has_path);
-                    if !answer.has_path { p.text(frame,"без связи",w-72.,y+3.,62.,10.,8.,p.muted,false); }
+                } else {
+                    p.rect(frame,indent+26.,top+8.,(w-indent-46.)*(0.62-0.09*(i.min(4) as f32)),2.,p.muted);
                 }
-                if answers.is_empty() {
-                    p.rect(frame,12.,top+7.,10.,10.,p.line);
-                    p.text(frame,"Добавьте первый ответ",32.,top+4.,w-46.,12.,9.,p.muted,false);
-                } else if answers.len() > visible && capacity >= 3 {
-                    p.text(frame,&format!("Ещё {}",answers.len()-visible),34.,top+visible as f32*23.+1.,w-50.,12.,9.,p.muted,true);
+                if z>=0.44 && row_has_physical_socket(row,outgoing) {
+                    let center=p.point(w,top+ROW_H*0.5);
+                    let radius=if hot||armed {6.2} else {4.0};
+                    let stroke=if hot {pal_accent()} else {p.muted};
+                    let port=if row.linked() {
+                        rounded_rect(Point::new(center.x-radius,center.y-radius),Size::new(2.*radius,2.*radius),1.5)
+                    } else {canvas::Path::circle(center,radius)};
+                    frame.fill(&port,if armed||hot {pal_accent()} else if row.linked(){p.muted}else{surface});
+                    frame.stroke(&port,canvas::Stroke::default().with_color(stroke).with_width(1.3));
                 }
-            } else if !answers.is_empty() {
-                // In overview the menu structure is readable without tiny labels.
-                let top = header+12.;
-                for (i, answer) in answers.iter().take(3).enumerate() {
-                    let y = top+i as f32*14.;
-                    p.rect(frame,13.,y,7.,7.,if answer.has_path {p.head} else {p.line});
-                    p.rect(frame,27.,y+3.,(w-44.) * (0.72 - 0.12*i as f32),2.,p.line);
+                if !row.linked() && detailed && !hot {
+                    p.text(frame,"связать",w-64.,top+6.,48.,9.,8.,p.muted,false);
                 }
+            }
+            if list.rows.is_empty() {
+                p.round(frame,9.,CHOICE_TITLE_BOTTOM,w-18.,ROW_H,3.,field_bed);
+                if detailed {p.text(frame,"Добавьте варианты в свойствах",17.,CHOICE_TITLE_BOTTOM+4.,w-34.,11.,9.,p.muted,false);}
+            } else if list.hidden>0 && detailed {
+                let y=(row_top(list.rows.len())+1.).min(h-17.);
+                p.text(frame,&format!("Ещё {}",list.hidden),15.,y,w-34.,10.,8.,p.muted,true);
             }
         }
         CardKind::Ending => {
-            p.rect(frame,w-18.,17.,3.,h-34.,p.head);
-            p.rect(frame,w-11.,23.,1.,h-46.,p.muted);
-            p.round(frame,12.,10.,15.,15.,3.,p.head);
-            p.rect(frame,17.,15.,5.,5.,p.head_ink);
-            p.text(frame,"ФИНАЛ",35.,10.,w-61.,10.,8.,p.muted,true);
-            let extra = p.heading(frame,title(card,"Финал"),13.,34.,w-38.,19.,
-                if detailed {2} else {1},p.ink);
+            // Terminal silhouette: a closed final seal and no forward action.
+            p.round(frame,w-28.,12.,17.,h-24.,8.,film);
+            p.round(frame,w-24.,21.,9.,9.,3.,warm);
+            p.text(frame,"ФИНАЛ",15.,11.,w-56.,10.,8.,p.muted,true);
+            let extra=p.heading(frame,title(card,"Финал"),15.,30.,w-52.,20.,if detailed{2}else{1},p.ink);
+            let result=if field("ending_result").is_empty(){content}else{field("ending_result")};
+            let y=59.+extra;
+            let n=(((h-37.-y)/18.).floor() as usize).min(2);
+            if detailed && !result.is_empty() && n>0 {p.passage(frame,result,15.,y,w-55.,n);}
+            local_action(frame,"Смотреть финал",p.ink,field_bed,if dark{hex(0x49584E)}else{hex(0xD4DDD0)});
+        }
+        CardKind::Note => {
+            let triangle=canvas::Path::new(|b| {
+                b.move_to(p.point(w-14.,0.));b.line_to(p.point(w,14.));b.line_to(p.point(w-14.,14.));b.close();
+            });
+            frame.fill(&triangle,if dark{hex(0x55584C)}else{hex(0xE0D9BE)});
+            let rule=if dark {hex(0x656757)} else {hex(0xC6BC9C)};
+            p.rect(frame,12.,6.,2.,h-16.,rule);
+            p.text(frame,caption,22.,10.,w-47.,10.,8.,p.muted,true);
+            let x0=22.;
+            let extra=p.heading(frame,title(card,"Заметка"),x0,29.,w-41.,16.,if detailed{2}else{1},p.ink);
             if detailed {
-                let outcome = if field("ending_result").is_empty() {content} else {field("ending_result")};
-                if !outcome.is_empty() { p.passage(frame,outcome,14.,64.+extra,w-43.,(((h-74.-extra)/18.).floor() as usize).clamp(1,3)); }
+                let y=55.+extra;
+                let x=if let Some((image,(iw,ih)))=thumbnail {
+                    let fit=aspect_fit(47.,*iw,*ih);
+                    frame.draw_image(Rectangle::new(p.point(x0,y+3.),p.scale(fit.width,fit.height)),image);
+                    x0+54.
+                } else {x0};
+                let note=card.card_type=="note";
+                let reserved=if note {39.} else {11.};
+                let max=(((h-y-reserved)/18.).floor() as usize).min(4);
+                if max>0 {p.passage(frame,content,x,y,w-x-14.,max);}
+                if note {local_action(frame,"Править заметку",p.ink,field_bed,if dark{hex(0x49584E)}else{hex(0xD4DDD0)});}
             }
         }
-        CardKind::Speech | CardKind::Logic => {
-            if kind == CardKind::Speech {
-                p.round(frame,8.,9.,3.,h-18.,1.5,p.muted);
-                p.stripe(frame,&[(21.,18.),(26.,10.),(26.,17.)],p.muted);
+        CardKind::Speech|CardKind::Logic => {
+            if k==CardKind::Speech {
+                p.round(frame,9.,10.,3.,h-20.,1.5,p.muted);
+                p.stripe(frame,&[(22.,18.),(27.,10.),(27.,17.)],p.muted);
             } else {
-                let diamond = canvas::Path::new(|b| {
-                    b.move_to(p.point(21.,8.)); b.line_to(p.point(28.,15.)); b.line_to(p.point(21.,22.)); b.line_to(p.point(14.,15.)); b.close();
+                let diamond=canvas::Path::new(|b| {
+                    b.move_to(p.point(21.,8.));b.line_to(p.point(28.,15.));b.line_to(p.point(21.,22.));b.line_to(p.point(14.,15.));b.close();
                 });
                 frame.fill(&diamond,p.head);
             }
             p.text(frame,caption,35.,9.,w-48.,10.,8.,p.muted,true);
-            let x = if kind == CardKind::Speech { 20. } else { 13. };
-            p.text(frame,title(card,caption),x,31.,w-x-12.,18.,11.,p.ink,true);
+            let x=if k==CardKind::Speech{20.}else{13.};
+            let extra=p.heading(frame,title(card,caption),x,31.,w-x-12.,18.,if detailed{2}else{1},p.ink);
             if detailed {
-                let fields = visible_card_fields(card);
-                let preview = fields.iter().find(|(k,_)| k != "Говорящий").map_or(content,|(_,v)|v.as_str());
-                if card.card_type == "line" && !field("speaker").is_empty() {
-                    p.text(frame,field("speaker"),x,62.,w-x-12.,11.,9.,p.muted,true);
-                    p.passage(frame,preview,x,81.,w-x-14.,2);
-                } else { p.passage(frame,preview,x,64.,w-x-14.,3); }
+                let fields=visible_card_fields(card);
+                let preview=fields.iter().find(|(key,_)|key!="Говорящий").map_or(content,|(_,v)|v.as_str());
+                let speaker=field("speaker");
+                let y=61.+extra;
+                if !speaker.is_empty(){
+                    p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
+                    p.passage(frame,preview,x,y+18.,w-x-14.,2);
+                } else {p.passage(frame,preview,x,y,w-x-14.,3);}
             }
         }
     }
     frame.stroke(&body,canvas::Stroke::default().with_color(outline).with_width(outline_width));
-    paper
+    surface
 }
 
 pub(super) fn terminal_port(frame: &mut Frame, point: Point, radius: f32, stroke: Color, fill: Color) {
@@ -419,10 +538,45 @@ mod tests {
         let fields=card_field_values(r#"{"choice_options":["В архив","ДОМой"],"custom":14}"#);
         let rows=card_answers(&c,&fields,&es.iter().collect::<Vec<_>>(),&cards);
         assert_eq!(rows,[
-            Answer{title:"В архив".into(),has_path:false},
-            Answer{title:"ДОМой".into(),has_path:true},
-            Answer{title:"Позвать помощь".into(),has_path:true},
+            Answer{title:"В архив".into(),edge_id:None},
+            Answer{title:"ДОМой".into(),edge_id:Some(1)},
+            Answer{title:"Позвать помощь".into(),edge_id:Some(2)},
         ]);
+    }
+
+    #[test]
+    fn new_choice_row_hit_and_saved_wire_share_one_model_origin_legacy_stays_put() {
+        let mut c=card(1,"choice","Что делать?");
+        c.x=80.;c.y=60.;c.height=190.;
+        c.extra_json=json!({"choice_options":["Старый ответ","Точный ответ","Запасной"]}).to_string();
+        let a=card(2,"ending","Дом");
+        let cards=[&c,&a].into_iter().map(|card|(card.id,card)).collect();
+        let old=edge(1,2,"Старый ответ");
+        let mut fresh=edge(2,2,"Точный ответ");
+        fresh.source_anchor=CHOICE_ROW_ANCHOR.into();
+        let r=[&old,&fresh];
+        let exact=row_socket(&c,1);
+        assert_eq!(choice_wire_origin(&c,&r,&cards,None,Some(fresh.id)),Some(exact));
+        for z in [1.0,0.71,0.46] {
+            assert_eq!(control_at(&c,exact,z,&r,&cards),Some(CardControl::Follow(fresh.id)));
+            let free=row_socket(&c,2);
+            assert_eq!(control_at(&c,free,z,&r,&cards),Some(CardControl::ChoiceCable("Запасной".into())));
+        }
+        assert_eq!(board_edge_origin(&c,&old,0.71,&r,&cards),graph_anchor_point(&c,"right"));
+        assert_eq!(board_edge_origin(&c,&fresh,0.3,&r,&cards),graph_anchor_point(&c,"right"));
+        assert_eq!(normalize_graph_anchor(CHOICE_ROW_ANCHOR),"right");
+    }
+
+    #[test]
+    fn hidden_or_removed_row_does_not_remove_the_saved_wire() {
+        let mut c=card(1,"choice","Вход");
+        c.extra_json=json!({"choice_options":["А","Б","В","Г"]}).to_string();
+        let a=card(2,"ending","Дом");
+        let cards=[&c,&a].into_iter().map(|card|(card.id,card)).collect();
+        let mut e=edge(2,2,"Убрали из списка, но связь оставили");
+        e.source_anchor=CHOICE_ROW_ANCHOR.into();
+        assert_eq!(choice_wire_origin(&c,&[&e],&cards,None,Some(e.id)),None);
+        assert_eq!(board_edge_origin(&c,&e,1.,&[&e],&cards),graph_anchor_point(&c,"right"));
     }
 
     #[test]

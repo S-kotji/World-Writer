@@ -158,7 +158,7 @@ pub(super) fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->S
 
 pub(super) fn is_edit(m:&Message)->bool {
     use Message::*;
-    matches!(m, GraphPress{..}|GraphPortPress{..}|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
+    matches!(m, GraphPress{..}|GraphPortPress{..}|BoardChoicePortPress{..}|BoardCardAction{..}|BoardNoteEdit(_)|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
         DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
@@ -170,7 +170,7 @@ pub(super) fn is_edit(m:&Message)->bool {
 impl App {
     pub(super) fn cancel_board_link(&mut self) {
         self.link_mode = false; self.link_from = None;
-        self.port_from = None; self.port_pointer = None; self.board_port_anchor = None; self.board_cable_menu = None;
+        self.port_from = None; self.port_pointer = None; self.board_port_anchor = None; self.board_cable_menu = None; self.choice_cable_label=None;
     }
 
     pub(super) fn connect_board_cards(&mut self, src:i64, dst:i64, sa:Option<&'static str>, ta:Option<&'static str>) {
@@ -338,6 +338,7 @@ impl App {
             port_from:self.port_from.or(self.link_from).or(self.board_cable_menu.map(|m|m.from)),
             port_pointer:self.port_pointer.or(self.board_cable_menu.map(|m|(m.drop.x,m.drop.y))),
             port_anchor:self.board_port_anchor.or(self.board_cable_menu.map(|m|m.source_anchor)),
+            choice_label:self.choice_cable_label.as_deref(),
             pending_target_anchor:self.board_cable_menu.map(|m|m.target_anchor), link_mode:self.link_mode,
             selected_edge:self.selected_edge, multi:&self.board_multi, band:self.board_band,
         });

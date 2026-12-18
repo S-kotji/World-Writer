@@ -12,7 +12,7 @@ mod board_workspace;
 mod board_journey;
 mod board_cards;
 use board_cards::new_story_dimensions;
-use board_journey::BoardAuthor;
+use board_journey::{BoardAuthor,BoardInlineAction};
 mod clipped_canvas;
 use clipped_canvas::{clipped_canvas, clipped_frame};
 use board_workspace::{BoardCableMenu, BoardPreview, board_port_at, cable_target};
@@ -1186,6 +1186,9 @@ enum Message {
     GraphPanEnd,
     GraphZoomAt { x: f32, y: f32, factor: f32 },
     GraphPortPress { id: i64, anchor: &'static str },
+    BoardChoicePortPress { id:i64,label:String },
+    BoardCardAction { id:i64,action:BoardInlineAction },
+    BoardNoteEdit(i64),
     GraphTerminalPort(i64),
     BoardFit,
     BoardMore,
@@ -1990,6 +1993,7 @@ struct App {
     board_author: BoardAuthor,
     board_viewport: std::cell::Cell<Option<Size>>,
     board_cable_menu: Option<BoardCableMenu>,
+    choice_cable_label: Option<String>,
     board_port_anchor: Option<&'static str>,
     graph_cards: Vec<BoardCard>,
     graph_edges: Vec<BoardConnection>,
@@ -2116,7 +2120,7 @@ impl App {
             ..Default::default()
         });
         let world_gallery = initial_settings.world_gallery;
-        (App { board_preview: None, board_cable_menu: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { board_preview: None, board_cable_menu: None, choice_cable_label: None, board_author: BoardAuthor::default(), board_viewport: std::cell::Cell::new(None), board_port_anchor: None, editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_studio: MapStudio::default(), map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: true, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2390,13 +2394,17 @@ impl App {
             Message::GraphMove { x, y } => self.drag_move(x, y),
             Message::GraphCableLeave => { self.port_pointer = None; }
             Message::GraphCableSpawn(kind) => {
-                if let Some(menu)=self.board_cable_menu { clip_task=self.create_story_step_with_drop(Some(menu.from),kind,Some(menu)); }
+                if let Some(menu)=self.board_cable_menu {
+                    clip_task=if let Some(label)=self.choice_cable_label.clone() { self.create_named_choice_with_drop(menu,kind,&label) }
+                      else { self.create_story_step_with_drop(Some(menu.from),kind,Some(menu)) };
+                }
             }
             Message::GraphCableCancel => {
                 self.cancel_board_link();
                 self.status="Создание связи отменено".into();
             }
             Message::GraphRelease => {
+                self.choice_cable_label=None;
                 if self.port_from.is_some() { self.status = "Перетаскивание отменено".into(); }
                 self.port_from = None;
                 self.board_port_anchor = None;
@@ -2445,7 +2453,26 @@ impl App {
                 self.select_story_card(id,false);
                 self.status = "Вход финала · сюда можно подвести связь".into();
             }
+            Message::BoardNoteEdit(id) => {
+                if self.persist_board_quick() && self.graph_cards.iter().any(|c|c.id==id && c.card_type=="note") {
+                    self.select_story_card(id,false);
+                    self.open_card_edit();
+                }
+            }
+            Message::BoardCardAction { id,action } => {
+                if self.persist_board_quick() { clip_task=self.run_board_inline_action(id,action); }
+            }
+            Message::BoardChoicePortPress { id,label } => {
+                if !self.persist_board_quick() { return Task::none(); }
+                self.select_story_card(id,false);
+                self.port_from=Some(id);
+                self.board_port_anchor=Some(board_cards::CHOICE_ROW_ANCHOR);
+                self.port_pointer=None;
+                self.choice_cable_label=Some(label.clone());
+                self.status=format!("Ответ «{label}»: подведите связь к следующей карточке");
+            }
             Message::GraphPortPress { id, anchor } => {
+                self.choice_cable_label=None;
                 self.board_port_anchor = Some(anchor);
                 self.selected_edge = None;
                 self.board_multi.clear();
@@ -4743,14 +4770,20 @@ impl App {
             return;
         };
         let moved=self.port_pointer.take().is_some();
-        let hit = cable_target(&self.graph_cards,&self.graph_edges,Point::new(x,y),self.board_zoom,source);
+        let hit = card_cable_target(&self.graph_cards,&self.graph_edges,Point::new(x,y),self.board_zoom,source,self.choice_cable_label.as_deref());
         let source_anchor = self.board_port_anchor.take();
         match hit {
-            Some(target) => if let Some(reason)=target.error { self.status=reason; }
-                else { self.connect_board_cards(source,target.id,source_anchor,Some(target.anchor)); },
+            Some(target) => {
+                let named=self.choice_cable_label.take();
+                if let Some(reason)=target.error { self.status=reason; }
+                else if let Some(label)=named {
+                    self.drop_named_choice(source,&label,target.id,source_anchor,Some(target.anchor));
+                } else { self.connect_board_cards(source,target.id,source_anchor,Some(target.anchor)); }
+            },
             None => {
                 self.board_cable_menu=source_anchor.filter(|_|moved).and_then(|anchor|
                     board_workspace::cable_spawn_menu(&self.graph_cards,&self.graph_edges,source,anchor,Point::new(x,y),self.board_zoom));
+                if self.board_cable_menu.is_none() { self.choice_cable_label=None; }
                 self.status=if self.board_cable_menu.is_some() { "Выберите, какую карточку создать" }
                     else { "Связь отменена: здесь нельзя поставить новую карточку" }.into();
             }
@@ -8932,6 +8965,7 @@ struct GraphCanvas<'a> {
     port_from: Option<i64>,
     port_pointer: Option<(f32, f32)>,
     port_anchor: Option<&'static str>,
+    choice_label: Option<&'a str>,
     pending_target_anchor: Option<&'static str>,
     drag_active: bool,
     link_mode: bool,
@@ -9166,7 +9200,61 @@ fn node_contains(card: &BoardCard, p: Point) -> bool {
     p.x >= x && p.x <= x + size.width && p.y >= y && p.y <= y + size.height
 }
 
+fn card_cable_target(cards:&[BoardCard],edges:&[BoardConnection],point:Point,z:f32,src:i64,label:Option<&str>) -> Option<board_workspace::CableTarget> {
+    if let Some(label)=label {
+        let (id,anchor)=board_workspace::board_target_at(cards,point,z,src)?;
+        return Some(board_workspace::CableTarget{id,anchor,error:board_journey::choice_link_allowed(cards,edges,src,id,label).err()});
+    }
+    cable_target(cards,edges,point,z,src)
+}
+
+fn board_edge_origin(source:&BoardCard,edge:&BoardConnection,z:f32,
+    outgoing:&[&BoardConnection],by_id:&HashMap<i64,&BoardCard>) -> Point {
+    if edge.source_anchor==board_cards::CHOICE_ROW_ANCHOR && z>=0.44 {
+        if let Some(origin)=board_cards::choice_wire_origin(source,outgoing,by_id,None,Some(edge.id)) {return origin;}
+    }
+    graph_anchor_point(source,&edge.source_anchor)
+}
+
 impl<'a> GraphCanvas<'a> {
+    fn inline_at(&self,m:Point,z:f32)->Option<(i64,board_cards::CardControl)> {
+        if self.link_mode || self.port_from.is_some() || z<0.44 {return None;}
+        let by_id:HashMap<_,_>=self.cards.iter().map(|c|(c.id,c)).collect();
+        let control=|card:&BoardCard| {
+            let edges=self.edges.iter().filter(|e|e.source_card_id==card.id).collect::<Vec<_>>();
+            board_cards::control_at(card,m,z,&edges,&by_id).map(|control|(card.id,control))
+        };
+        if let Some(front)=self.cards.iter().rev().find(|c|node_contains(c,m)) {return control(front);}
+        let distance=|p:Point|(m.x-p.x).hypot(m.y-p.y);
+        let nearest=self.cards.iter().rev().filter(|c|c.card_type=="choice").filter_map(|card| {
+            let item=control(card)?;
+            let outgoing=self.edges.iter().filter(|e|e.source_card_id==card.id).collect::<Vec<_>>();
+            let origin=match &item.1 {
+                board_cards::CardControl::ChoiceCable(label)=>board_cards::choice_wire_origin(card,&outgoing,&by_id,Some(label),None),
+                board_cards::CardControl::Follow(edge)=>board_cards::choice_wire_origin(card,&outgoing,&by_id,None,Some(*edge)),
+                _=>None,
+            }?;
+            // A covered old/new socket is never picked through another card.
+            let idx=self.cards.iter().position(|c|c.id==card.id)?;
+            if self.cards[idx+1..].iter().any(|c| node_contains(c,origin)) {return None;}
+            Some((distance(origin),item))
+        }).min_by(|a,b|a.0.total_cmp(&b.0));
+        nearest.and_then(|(d,item)| {
+            let conventional=board_port_at(self.cards,m,z).and_then(|(id,side)|by_id.get(&id).map(|c|distance(graph_anchor_point(c,side))));
+            (!conventional.is_some_and(|p|p+0.01<d)).then_some(item)
+        })
+    }
+
+    fn conventional_port_used(&self,id:i64,side:&str)->bool {
+        self.edges.iter().any(|e|(e.target_card_id==id && normalize_graph_anchor(&e.target_anchor)==side) ||
+            (e.source_card_id==id && e.source_anchor!=board_cards::CHOICE_ROW_ANCHOR && normalize_graph_anchor(&e.source_anchor)==side))
+    }
+
+    fn source_port_offered(&self,id:i64,side:&str)->bool {
+        self.cards.iter().find(|c|c.id==id).is_some_and(|c|
+            c.card_type!="ending" && (c.card_type!="choice" || side!="right" || self.conventional_port_used(id,side)))
+    }
+
     fn terminal_port(&self, id: i64, side: &str) -> bool {
         self.cards.iter().any(|c|c.id == id && c.card_type == "ending") &&
             self.edges.iter().any(|e| (e.target_card_id == id && normalize_graph_anchor(&e.target_anchor)==side) ||
@@ -9180,7 +9268,10 @@ impl<'a> GraphCanvas<'a> {
         let mut best: Option<(f32, i64)> = None;
         for edge in self.edges {
             let (Some(a), Some(b)) = (by_id.get(&edge.source_card_id), by_id.get(&edge.target_card_id)) else { continue };
-            let from = graph_anchor_point(a, &edge.source_anchor);
+            let outgoing=if edge.source_anchor==board_cards::CHOICE_ROW_ANCHOR {
+                self.edges.iter().filter(|e|e.source_card_id==a.id).collect::<Vec<_>>()
+            } else {Vec::new()};
+            let from=board_edge_origin(a,edge,z,&outgoing,&by_id);
             let to = graph_anchor_point(b, &edge.target_anchor);
             let (c1, c2) = edge_curve_for_anchors(from, to, &edge.source_anchor, &edge.target_anchor, 40.0);
             let mut previous = from;
@@ -9246,6 +9337,7 @@ fn draw_board_edge(frame: &mut Frame, from: Point, c1: Point, c2: Point, to: Poi
 
 #[derive(Default)]
 struct GraphCanvasState {
+    card_action:Option<(i64,board_cards::CardControl)>,
     cable_press: Option<Point>,
     cable_moved: bool,
 }
@@ -9279,16 +9371,24 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 (event::Status::Captured, Some(Message::GraphPanEnd))
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                state.cable_press=None; state.cable_moved=false;
+                state.cable_press=None; state.cable_moved=false; state.card_action=None;
                 if let Some(p) = cursor.position_in(bounds) {
                     let m = graph_screen_to_model(p, z, self.offset);
+                    if let Some((id,action))=self.inline_at(m,z) {
+                        if let board_cards::CardControl::ChoiceCable(label)=action {
+                            state.cable_press=Some(p);
+                            return (event::Status::Captured,Some(Message::BoardChoicePortPress{id,label}));
+                        }
+                        state.card_action=Some((id,action));
+                        return (event::Status::Captured,None);
+                    }
                     // Средняя кнопка мыши перемещает всё полотно, не меняя координаты узлов.
                     // Выход справа (круг на правом крае) тянет новую связь.
                     if let Some((id, anchor)) = board_port_at(self.cards, m, z) {
                         if self.link_mode {
                             return (event::Status::Captured, Some(Message::GraphPress { id, dx: 0.0, dy: 0.0 }));
                         }
-                        if self.cards.iter().any(|c|c.id==id && c.card_type!="ending") {
+                        if self.source_port_offered(id,anchor) {
                             state.cable_press=Some(p);
                             return (event::Status::Captured, Some(Message::GraphPortPress { id, anchor }));
                         }
@@ -9358,6 +9458,21 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             },
             canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 let position=cursor.position_in(bounds);
+                if let Some(action)=state.card_action.take() {
+                    let matched=position.and_then(|p|self.inline_at(graph_screen_to_model(p,z,self.offset),z));
+                    if matched.as_ref()==Some(&action) {
+                        let (id,kind)=action;
+                        let action=match kind {
+                            board_cards::CardControl::SceneText=>BoardInlineAction::OpenSceneText,
+                            board_cards::CardControl::NoteText=>return (event::Status::Captured,Some(Message::BoardNoteEdit(id))),
+                            board_cards::CardControl::EndingTest=>BoardInlineAction::RehearseEnding,
+                            board_cards::CardControl::Follow(edge)=>BoardInlineAction::FollowChoiceEdge(edge),
+                            board_cards::CardControl::ChoiceCable(_)=>return (event::Status::Captured,None),
+                        };
+                        return (event::Status::Captured,Some(Message::BoardCardAction{id,action}));
+                    }
+                    return (event::Status::Captured,None);
+                }
                 let travelled=position.is_some_and(|p|state.has_cable_travel(p));
                 let was_press=state.cable_press.take().is_some();
                 state.cable_moved=false;
@@ -9378,15 +9493,18 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
         let m = graph_screen_to_model(p, self.zoom, self.offset);
         if self.pan_active { return mouse::Interaction::Grabbing; }
         if let Some(source) = self.port_from {
-            return match cable_target(self.cards,self.edges,m,self.zoom,source) {
+            return match card_cable_target(self.cards,self.edges,m,self.zoom,source,self.choice_label) {
                 Some(hit) if hit.error.is_some() => mouse::Interaction::NotAllowed,
                 Some(_) => mouse::Interaction::Pointer, None => mouse::Interaction::Crosshair,
             };
         }
         if self.link_mode { return mouse::Interaction::Crosshair; }
+        if let Some((_,action))=self.inline_at(m,self.zoom) {
+            return if matches!(action,board_cards::CardControl::ChoiceCable(_)) {mouse::Interaction::Crosshair} else {mouse::Interaction::Pointer};
+        }
         if let Some((id,side)) = board_port_at(self.cards,m,self.zoom) {
             if self.terminal_port(id,side) { return mouse::Interaction::Pointer; }
-            if self.cards.iter().any(|c|c.id==id && c.card_type!="ending") { return mouse::Interaction::Crosshair; }
+            if self.source_port_offered(id,side) { return mouse::Interaction::Crosshair; }
         }
         if self.cards.iter().rev().any(|c|node_contains(c,m)) { return mouse::Interaction::Grab; }
         if self.edge_at(m,self.zoom).is_some() { return mouse::Interaction::Pointer; }
@@ -9421,9 +9539,11 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
 
         // Индекс карточек строится один раз за кадр: связи не выполняют повторный линейный поиск.
         let by_id: HashMap<i64, &BoardCard> = self.cards.iter().map(|card| (card.id, card)).collect();
+        let mut outgoing:HashMap<i64,Vec<&BoardConnection>>=HashMap::new();
+        for edge in self.edges {outgoing.entry(edge.source_card_id).or_default().push(edge);}
         for edge in self.edges {
             if let (Some(a), Some(b)) = (by_id.get(&edge.source_card_id), by_id.get(&edge.target_card_id)) {
-                let from_model = graph_anchor_point(a, &edge.source_anchor);
+                let from_model=board_edge_origin(a,edge,z,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id);
                 let to_model = graph_anchor_point(b, &edge.target_anchor);
                 let from = Point::new(from_model.x * z, from_model.y * z);
                 let to = Point::new(to_model.x * z, to_model.y * z);
@@ -9493,7 +9613,7 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
 
         // A bad target never gets a snapped tip or a lit input. The outline only explains rejection.
         let hit = self.port_from.zip(self.port_pointer).and_then(|(src, (x, y))|
-            cable_target(self.cards,self.edges,Point::new(x,y),z,src));
+            card_cable_target(self.cards,self.edges,Point::new(x,y),z,src,self.choice_label));
         let snap=hit.as_ref().filter(|h|h.error.is_none());
         let mut rejection_mark=None;
         let target_color=if is_dark() { hex(0x87DCAF) } else { hex(0x176343) };
@@ -9503,7 +9623,10 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             let attached = snap.and_then(|h| by_id.get(&h.id).map(|card| (*card,h.anchor)));
             let sa = self.port_anchor.unwrap_or_else(|| attached.map_or_else(|| graph_anchor_toward_point(a, pointer), |(b,_)| graph_anchor_pair(a,b).0));
             let ta = attached.map_or(self.pending_target_anchor.unwrap_or_else(||opposite_graph_anchor(sa)), |(_, anchor)| anchor);
-            let from = graph_anchor_point(a, sa);
+            let from=if sa==board_cards::CHOICE_ROW_ANCHOR && z>=0.44 {
+                board_cards::choice_wire_origin(a,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.choice_label,None)
+                    .unwrap_or_else(||graph_anchor_point(a,sa))
+            } else {graph_anchor_point(a,sa)};
             let to = attached.map_or(pointer, |(b, anchor)| graph_anchor_point(b, anchor));
             let from = Point::new(from.x*z, from.y*z);
             let to = Point::new(to.x*z, to.y*z);
@@ -9524,11 +9647,13 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
             }
         }
 
-        let mut outgoing: HashMap<i64, Vec<&BoardConnection>> = HashMap::new();
         let mut anchors_used = HashSet::new();
         for edge in self.edges {
-            outgoing.entry(edge.source_card_id).or_default().push(edge);
-            anchors_used.insert((edge.source_card_id,normalize_graph_anchor(&edge.source_anchor)));
+            if edge.source_anchor!=board_cards::CHOICE_ROW_ANCHOR || z<0.44 ||
+                by_id.get(&edge.source_card_id).is_none_or(|a|board_cards::choice_wire_origin(a,outgoing.get(&a.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,None,Some(edge.id)).is_none())
+            {
+                anchors_used.insert((edge.source_card_id,normalize_graph_anchor(&edge.source_anchor)));
+            }
             anchors_used.insert((edge.target_card_id,normalize_graph_anchor(&edge.target_anchor)));
         }
         let pointer = cursor.position_in(bounds).map(|p|graph_screen_to_model(p,z,self.offset));
@@ -9541,7 +9666,8 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 else if selected || self.port_from == Some(card.id) { (pal_accent(), (2.2*z).max(1.4)) }
                 else { (pal_border(), 1.0*z) };
             let surface = board_cards::draw_card(&mut frame,card,z,outline,outline_w,
-                outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id));
+                outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,self.image_handles.get(&card.id),
+                pointer,if self.port_from==Some(card.id) {self.choice_label} else {None});
             let terminal = card.card_type == "ending";
             let hovered_card = pointer.is_some_and(|p|node_contains(card,p));
             for side in ["top", "bottom", "left", "right"] {
@@ -9550,10 +9676,20 @@ impl<'a> canvas::Program<Message> for GraphCanvas<'a> {
                 let captured = snap.is_some_and(|h|h.id==card.id && h.anchor==side);
                 let source = self.port_from == Some(card.id) && self.port_anchor == Some(side);
                 let used = anchors_used.contains(&(card.id,side));
-                let primary = !terminal && side=="right" && self.port_from.is_none() && !self.link_mode;
+                let primary = !terminal && card.card_type!="note" && card.card_type!="choice" && side=="right" && self.port_from.is_none() && !self.link_mode;
                 let editing = self.port_from.is_none() && (hovered || hovered_card || selected || self.link_mode);
                 if !used && !captured && !source && !primary && !editing { continue; }
                 if terminal && !used && !captured { continue; }
+                if card.card_type=="choice" && side=="right" && !used && !captured && !source && !self.link_mode { continue; }
+                if card.card_type=="choice" && side=="right" && used && !captured && !source && !self.link_mode
+                    && board_cards::row_socket_near(card,outgoing.get(&card.id).map(Vec::as_slice).unwrap_or(&[]),&by_id,p,z)
+                {
+                    // Preserve the saved edge and hit. The legacy center point is
+                    // a tick where a second circle would compete with a real row.
+                    let q=Point::new(p.x*z,p.y*z);
+                    frame.fill_rectangle(Point::new(q.x-1.,q.y-3.),Size::new(2.,6.),pal_muted());
+                    continue;
+                }
                 let radius = if captured { 7.5 } else if source || (hovered && editing) { 6. } else if primary { 4.9 }
                     else { (3.8*z).clamp(2.6,5.1) };
                 let point = Point::new(p.x*z,p.y*z);
