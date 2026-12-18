@@ -27,7 +27,7 @@ use writer_world_core::models::{BoardCard, BoardCardPatch, BoardConnection, Cate
 use writer_world_core::map_model::{connection_ends, drawing_color, drawing_points, drawing_width, MapData};
 use writer_world_core::story_graph::{calculate_flow_layout, missing_choice_options, parse_dialogue_script, story_node_type, validate_story_flow, FlowLayoutOptions, Level, STORY_NODE_TYPES};
 use writer_world_core::storage::ProjectDatabase;
-use writer_world_core::layout::{image_dims, line_segments, CaretRect, DocumentLayout, LayoutConfig, LineSegment, PlacedItem, TextMeasurer};
+use writer_world_core::layout::{image_dims, line_atom_offsets, line_segments, CaretRect, DocumentLayout, LayoutConfig, LineSegment, PlacedItem, TextMeasurer};
 
 const SCREEN_PAD: f32 = 20.0;
 /// Ниже этой ширины панель «Мир» показывает карточки строками, а не сетку.
@@ -414,9 +414,6 @@ fn icon_sized(bytes: &'static [u8], size: f32) -> Element<'static, Message> {
         .content_fit(iced::ContentFit::Contain)
         .into()
 }
-
-/// Шрифты читаются один раз; измеритель использует общий набор.
-static FONTS: std::sync::OnceLock<std::sync::Arc<writer_world_core::font_measure::FontSet>> = std::sync::OnceLock::new();
 
 /// Тема: тёмная или светлая. Выставляется при запуске и при смене темы в меню.
 static DARK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1048,13 +1045,15 @@ fn doc_font(style: &writer_world_core::document::CharStyle) -> iced::Font {
     let name = style.font_family.as_deref().unwrap_or("Arial");
     let mut names = NAMES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     let name = *names.entry(name.to_string()).or_insert_with(|| Box::leak(name.to_string().into_boxed_str()));
-    iced::Font::with_name(name)
+    iced::Font {
+        weight: if style.bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
+        style: if style.italic { iced::font::Style::Italic } else { iced::font::Style::Normal },
+        ..iced::Font::with_name(name)
+    }
 }
 
-fn measurer() -> writer_world_core::font_measure::FontMeasurer {
-    let fonts = FONTS.get_or_init(|| std::sync::Arc::new(writer_world_core::font_measure::FontSet::load()));
-    writer_world_core::font_measure::FontMeasurer::new(fonts.clone())
-}
+mod manuscript_measure;
+use manuscript_measure::{doc_size, measurer, DOC_SHAPING};
 
 /// Масштаб и левый край листа в области холста. Лист уменьшается, если не помещается
 /// по ширине (не меньше 35%), и центрируется в доступной области.
@@ -1250,6 +1249,7 @@ enum Message {
     TreeSelect(i64),
     TreeAction(TreeAction),
     RenameInput(String),
+    RenameCancel,
     ToggleWorld,
     CategorySelect(i64),
     ObjectSelect(i64),
@@ -1325,6 +1325,7 @@ enum Message {
     CreateDetachedTabGroup,
     MainWindowOpened(iced::window::Id),
     DetachedWindowOpened(Vec<PaneKind>, iced::window::Id),
+    WindowCloseRequested(iced::window::Id),
     WindowClosed(iced::window::Id),
     SplitStart(Split),
     SplitMove(f32),
@@ -2002,6 +2003,7 @@ struct App {
     /// Раскрытые папки дерева.
     expanded: HashSet<i64>,
     tree_selected: Option<i64>,
+    rename_target: Option<i64>,
     rename_text: String,
     /// Раздел «Мир» вместо дерева страниц.
     world_mode: bool,
@@ -2068,10 +2070,11 @@ impl App {
         let (_, open_main_window) = iced::window::open(iced::window::Settings {
             size: iced::Size::new(1360.0, 900.0),
             min_size: Some(iced::Size::new(1360.0, 800.0)),
+            exit_on_close_request: false,
             ..Default::default()
         });
         let world_gallery = initial_settings.world_gallery;
-        (App { editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: false, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
+        (App { editor, graph_view: false, graph_cards: Vec::new(), graph_edges: Vec::new(), graph_image_handles: HashMap::new(), drag: None, port_from: None, port_pointer: None, font_grid_open: false, object_window: false, object_window_pos: (360.0, 90.0), table_window: false, color_window: false, color_accent: false, dialog_task: None, picked_image: None, font_preview: None, format_window: false, format_window_pos: (480.0, 140.0), hover_page: None, over_pages: false, drag_page: None, link_window_pos: (380.0, 160.0), hover_item: None, drag_link: None, link_hover: None, color_window_pos: (460.0, 120.0), color_hsv: (0.0, 0.8, 0.9), table_window_pos: (420.0, 140.0), table_size: (3, 3), float_drag: None, font_pos: (0.0, 0.0), selected_edge: None, card_edit: None, edge_edit: None, flow_report: None, modifiers: iced::keyboard::Modifiers::default(), board_multi: HashSet::new(), board_band: None, map_multi: HashSet::new(), cursor_pos: (0.0, 0.0), ctx_pos: (0.0, 0.0), selected: None, link_mode: false, link_from: None, layout, goal_x: None, image_handles, map_view: false, map: MapData::default(), map_drag: None, map_selected: None, map_connection_selected: None, map_connection_title: String::new(), map_connection_source: String::new(), map_connection_target: String::new(), map_connection_world_object: String::new(), map_connection_color_input: String::new(), map_world_object_names: HashMap::new(), map_marker_color_input: String::new(), map_offset: (0.0, 0.0), map_link_mode: false, map_link_from: None, map_drawing_mode: false, map_drawing_points: Vec::new(), map_rename_text: String::new(), map_image_handles: HashMap::new(), map_image_sizes: HashMap::new(), pages: Vec::new(), expanded: HashSet::new(), tree_selected: None, rename_target: None, rename_text: String::new(), menu_open: None, settings: initial_settings, show_pages, show_world, ctx: None, board_zoom: 1.0, graph_offset: (0.0, 0.0), graph_pan_last: None, map_zoom: 1.0, link_input: String::new(), link_open: false, open_tabs: Vec::new(), active_space: None, active_map_file: None, page_search_open: false, world_search_open: false, world_category_prompt: false, world_category_name: String::new(), world_category_edit_id: None, world_object_prompt: false, world_create_object_name: String::new(), world_list_view: world_gallery, pages_w, world_w, window_w: 1360.0, window_h: 900.0, drag_split: None, panes, main_window_id: None, detached_windows: HashMap::new(), detached_kinds: HashSet::new(), saved_panel_layout: None, pending_detach: None, pending_detach_queue: VecDeque::new(), detached_position_dirty_since: None, vars_open: false, dialogue_import_open: false, dialogue_import_title: String::from("Новый диалог"), dialogue_import_purpose: String::new(), dialogue_import_script: text_editor::Content::new(), browser_open: false, map_marker_search: String::new(), map_labels_visible: false, variables: Vec::new(), var_name: String::new(), var_type: String::from("boolean"), var_initial: String::new(), var_description: String::new(), var_edit_id: None, search: String::new(), object_search: String::new(), world_mode: false, categories: Vec::new(), selected_category: None, objects: Vec::new(), selected_object: None, object_name: String::new(), object_short: String::new(), object_desc: String::new(), object_extra_json: text_editor::Content::with_text("{}"), object_typed_values: HashMap::new(), object_images: HashMap::new(), project: None, status, editor_dirty_since: None, object_dirty_since: None, card_dirty_since: None }, open_main_window.map(Message::MainWindowOpened))
     }
 
     /// Сохраняет только итоговое состояние панелей, а не каждый кадр перетаскивания.
@@ -2299,6 +2302,7 @@ impl App {
         let mut clip_task: Task<Message> = Task::none();
         match message {
             Message::Click { page, x, y } => {
+                self.rename_target = None;
                 let cell = self.layout.cell_at(self.editor.document(), &measurer(), page, x, y);
                 if let Some(cell) = cell {
                     self.editor.enter_cell(cell);
@@ -2308,10 +2312,19 @@ impl App {
                 self.goal_x = None;
             }
             Message::Key(window_id, key, modifiers, text) => {
-                if self.main_window_id == Some(window_id) {
+                if self.rename_target.is_some() {
+                    if key == Key::Named(Named::Escape) { self.rename_target = None; }
+                } else if self.main_window_id == Some(window_id) {
+                    let opening_search = self.project.is_some() && !self.page_search_open
+                        && (modifiers.command() || modifiers.control()) && !modifiers.alt()
+                        && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("f"));
                     match self.clipboard_shortcut(&key, &modifiers) {
                         Some(task) => clip_task = task,
                         None => self.on_key(key, modifiers, text),
+                    }
+                    if opening_search && self.page_search_open {
+                        self.show_pages = true;
+                        clip_task = text_input::focus(text_input::Id::new("page-search"));
                     }
                 }
             }
@@ -2526,9 +2539,13 @@ impl App {
             Message::MapChooseMarkerImage => self.choose_selected_marker_image(),
             Message::MapClearMarkerImage => self.clear_selected_marker_image(),
             Message::SelectPage(id) => self.select_page(id),
-            Message::TreeSelect(id) => self.tree_select(id),
+            Message::TreeSelect(id) => {
+                self.rename_target = None;
+                self.tree_select(id);
+            }
             Message::TreeAction(action) => self.tree_action(action),
             Message::RenameInput(value) => self.rename_text = value,
+            Message::RenameCancel => self.rename_target = None,
             Message::ToggleWorld => self.toggle_world(),
             Message::CategorySelect(id) => self.select_category(id),
             Message::ObjectSelect(id) => {
@@ -2639,6 +2656,7 @@ impl App {
             Message::LinkInput(value) => self.link_input = value,
             Message::CtxOpen(menu) => {
                 self.ctx_pos = self.cursor_pos;
+                self.rename_target = None;
                 match &menu {
                     CtxMenu::Page(id) => self.tree_selected = Some(*id),
                     CtxMenu::Object(id) => self.select_object(*id),
@@ -2656,7 +2674,12 @@ impl App {
                 }
                 self.ctx = Some(menu);
             }
-            Message::CtxAction(action, id) => self.ctx_action(action, id),
+            Message::CtxAction(action, id) => {
+                self.ctx_action(action, id);
+                if matches!(action, CtxAction::Rename) && self.rename_target == Some(id) {
+                    clip_task = text_input::focus(text_input::Id::new("rename-page"));
+                }
+            }
             Message::CtxClose => self.ctx = None,
             Message::MenuHover(menu) => {
                 if self.menu_open.is_some() {
@@ -2780,11 +2803,15 @@ impl App {
                     }
                 }
             }
-            Message::WindowClosed(id) => {
-                if self.main_window_id == Some(id) {
-                    let _ = self.save_all_now();
+            Message::WindowCloseRequested(id) if self.main_window_id == Some(id) => {
+                // Окно и несохранённый текст должны остаться доступными при ошибке записи.
+                if self.save_all_now() {
                     return iced::exit();
                 }
+                self.status = format!("Окно не закрыто: {}", self.status);
+            }
+            Message::WindowCloseRequested(_) => {} // Плавающие окна закрываются обычным способом.
+            Message::WindowClosed(id) => {
                 if let Some(window) = self.detached_windows.remove(&id) {
                     if window.panes.len() > 1 {
                         self.settings.detached_group_open = false;
@@ -2921,7 +2948,12 @@ impl App {
                     self.status = "Положение панелей сохранено".to_string();
                 }
             }
-            Message::TogglePageSearch => self.page_search_open = !self.page_search_open,
+            Message::TogglePageSearch => {
+                self.toggle_page_search();
+                if self.page_search_open {
+                    clip_task = text_input::focus(text_input::Id::new("page-search"));
+                }
+            }
             Message::SelectTab(id) => self.select_page(id),
             Message::CloseTab(id) => {
                 let was_active = self.active_file() == Some(id);
@@ -3298,6 +3330,7 @@ impl App {
                 if !self.save_all_now() { return; }
                 self.card_edit = None;
                 self.project = None;
+                self.rename_target = None;
                 self.pages.clear();
                 self.editor = Editor::new(Document::empty());
                 self.image_handles.clear();
@@ -3335,7 +3368,7 @@ impl App {
                 self.status = format!("Листов A4 в документе: {pages}. Ручных разрывов страниц: {breaks}");
             }
             Tool::Shortcuts => {
-                self.status = "Ctrl+B жирный, Ctrl+I курсив, Ctrl+U подчёркивание, Ctrl+A выделить всё, Ctrl+Z отмена, Ctrl+Y повтор, Tab переход между ячейками таблицы".to_string();
+                self.status = "Ctrl+O — открыть проект; Ctrl+N — новая страница; Ctrl+Shift+N — новый проект; Ctrl+F — поиск страниц; Ctrl+S — сохранить; Ctrl+Z / Ctrl+Y — отменить / повторить.".to_string();
             }
             Tool::InsertLink => self.link_open = !self.link_open,
             Tool::LinkInsertNow => {
@@ -3428,7 +3461,7 @@ impl App {
     /// Ctrl+C / Ctrl+X / Ctrl+V в редакторе: буфер обмена системы. None — клавиша не наша.
     fn clipboard_shortcut(&mut self, key: &Key, modifiers: &Modifiers) -> Option<Task<Message>> {
         let ctrl = modifiers.command() || modifiers.control();
-        if !ctrl || modifiers.alt() || self.active_tab() != TabKind::Editor || self.editor.in_cell() {
+        if !ctrl || self.project.is_none() || modifiers.alt() || self.active_tab() != TabKind::Editor || self.editor.in_cell() {
             return None;
         }
         let Key::Character(c) = key else { return None };
@@ -3485,7 +3518,7 @@ impl App {
                     "n" if self.project.is_some() && !shift => { self.tree_create(false); true }
                     "n" => { self.new_project(); true }
                     "o" => { self.open_project(); true }
-                    "f" if self.project.is_some() => { self.page_search_open = !self.page_search_open; true }
+                    "f" if self.project.is_some() => { self.toggle_page_search(); true }
                     "q" => { self.apply_tool(Tool::Quit); true }
                     _ => false,
                 };
@@ -3494,6 +3527,21 @@ impl App {
                     return;
                 }
             }
+        }
+
+        // Non-editor surfaces never send text, Backspace or undo to a hidden manuscript.
+        if self.project.is_none() { return; }
+        if self.active_tab() != TabKind::Editor {
+            if ctrl && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("a")) {
+                if self.active_tab() == TabKind::Board {
+                    self.board_multi = self.graph_cards.iter().map(|c| c.id).collect();
+                    self.selected_edge = None;
+                    self.sync_primary();
+                } else {
+                    self.map_multi = self.map.markers.iter().map(|m| m.id.clone()).collect();
+                }
+            }
+            return;
         }
 
         if ctrl {
@@ -3519,14 +3567,6 @@ impl App {
                     "b" => self.editor.toggle_bold(),
                     "i" => self.editor.toggle_italic(),
                     "u" => self.editor.toggle_underline(),
-                    "a" if self.active_tab() == TabKind::Board => {
-                        self.board_multi = self.graph_cards.iter().map(|c| c.id).collect();
-                        self.selected_edge = None;
-                        self.sync_primary();
-                    }
-                    "a" if self.active_tab() == TabKind::Map => {
-                        self.map_multi = self.map.markers.iter().map(|m| m.id.clone()).collect();
-                    }
                     "a" => self.editor.select_all(),
                     "z" if shift => {
                         self.editor.redo();
@@ -3632,6 +3672,11 @@ impl App {
 
     fn open_path(&mut self, path: PathBuf) {
         if !self.save_all_now() { return; }
+        // SQLite's create-if-missing mode must not recreate a removed recent project.
+        if !path.is_file() {
+            self.status = format!("Файл проекта не найден: {}", path.display());
+            return;
+        }
         let db = match ProjectDatabase::open(&path) {
             Ok(db) => db,
             Err(e) => {
@@ -3652,12 +3697,10 @@ impl App {
         };
         self.editor = Editor::new(Document::from_html(&page.content));
         self.editor_dirty_since = None;
-        self.image_handles = self.collect_handles();
         self.status = format!("Открыто: {}", page.title);
-        self.open_tabs.clear();
-        self.active_space = None;
-        self.active_map_file = None;
         self.project = Some(OpenProject { db, page_id: page.id });
+        self.activate_project_page(page.id);
+        self.image_handles = self.collect_handles();
         self.card_edit = None;
         self.selected_object = None;
         self.object_dirty_since = None;
@@ -3666,6 +3709,26 @@ impl App {
         self.remember_recent(&path);
         self.refresh_world();
         self.queue_detached_restore_for_project();
+    }
+
+    // A project opens on the manuscript, never on a previous project's filter or stale tab.
+    fn activate_project_page(&mut self, id: i64) {
+        self.open_tabs = vec![id];
+        self.active_space = None;
+        self.active_map_file = None;
+        self.map_view = false;
+        self.graph_view = false;
+        self.ctx = None;
+        self.menu_open = None;
+        self.format_window = false;
+        self.world_search_open = false;
+        self.object_search.clear();
+        self.page_search_open = false;
+        self.search.clear();
+        self.expanded.clear();
+        self.tree_selected = Some(id);
+        self.rename_target = None;
+        self.rename_text.clear();
     }
 
     fn new_project(&mut self) {
@@ -3698,13 +3761,10 @@ impl App {
         self.editor_dirty_since = None;
         self.image_handles = self.collect_handles();
         self.status = format!("Создан проект: {}", path.display());
-        self.open_tabs.clear();
-        self.active_space = None;
-        self.active_map_file = None;
         self.project = Some(OpenProject { db, page_id });
+        self.activate_project_page(page_id);
         self.card_edit = None;
         self.selected_object = None;
-        self.format_window = true;
         self.relayout();
         self.object_dirty_since = None;
         self.clear_object_fields();
@@ -5357,10 +5417,16 @@ impl App {
         }
     }
 
+    /// Закрытие поиска не должно оставлять скрытый фильтр.
+    fn toggle_page_search(&mut self) {
+        self.page_search_open = !self.page_search_open;
+        if !self.page_search_open { self.search.clear(); }
+    }
+
     /// Поле поиска страниц: видно, только когда открыто кнопкой с лупой.
     fn page_search_field(&self) -> Element<'_, Message> {
         if self.page_search_open {
-            text_input("Поиск страниц", &self.search).padding([6.5, 8.0]).style(input_style).on_input(Message::SearchInput).into()
+            text_input("Поиск по названию", &self.search).id(text_input::Id::new("page-search")).padding([6.5, 8.0]).style(input_style).on_input(Message::SearchInput).into()
         } else {
             Column::new().into()
         }
@@ -5456,7 +5522,7 @@ impl App {
             CtxAction::Rename => {
                 self.tree_selected = Some(id);
                 self.rename_text = self.row_title(id);
-                self.tree_rename();
+                self.rename_target = Some(id);
             }
             CtxAction::Duplicate => {
                 self.tree_selected = Some(id);
@@ -5563,11 +5629,7 @@ impl App {
                 self.expanded.insert(id);
             }
         } else {
-            if self.row_kind(id) == Some(RowKind::Page) {
-                self.show_tab(TabKind::Editor);
-            }
             self.select_page(id);
-            self.refresh_pages();
         }
     }
 
@@ -5622,7 +5684,8 @@ impl App {
     }
 
     fn tree_rename(&mut self) {
-        let Some(id) = self.tree_selected else {
+        // Target is the item whose name the user actually edited.
+        let Some(id) = self.rename_target else {
             self.status = "Сначала выберите элемент".to_string();
             return;
         };
@@ -5639,6 +5702,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.refresh_pages();
+                self.rename_target = None;
                 self.status = format!("Переименовано: {title}");
             }
             Err(e) => self.status = format!("Не удалось переименовать: {e}"),
@@ -5754,7 +5818,15 @@ impl App {
             self.open_file(id);
             return;
         }
-        if !self.save_project() { return; }
+        if self.project.as_ref().is_some_and(|project| project.page_id == id) {
+            // Не пересоздаём редактор: повторный клик сохраняет курсор и историю отмены.
+            self.show_tab(TabKind::Editor);
+            if !self.open_tabs.contains(&id) {
+                self.open_tabs.push(id);
+            }
+            return;
+        }
+        if self.editor_dirty_since.is_some() && !self.save_project() { return; }
         let Some(project) = &self.project else {
             return;
         };
@@ -5772,6 +5844,7 @@ impl App {
         if let Some(project) = &mut self.project {
             project.page_id = id;
         }
+        self.show_tab(TabKind::Editor);
         if !self.open_tabs.contains(&id) {
             self.open_tabs.push(id);
         }
@@ -6006,12 +6079,12 @@ impl App {
     /// Стартовый экран без открытого проекта: как в Python — кнопки слева, недавние справа, «Настройки» внизу.
     fn welcome_view(&self) -> Element<'_, Message> {
         let actions = column![
-            button(text("Создать новый").size(FONT_UI))
+            button(text("Создать проект…").size(FONT_UI))
                 .width(Length::Fixed(204.0))
                 .padding([9, 10])
                 .style(ui_btn_style(false))
                 .on_press(Message::Tool(Tool::New)),
-            button(text("Загрузить").size(FONT_UI))
+            button(text("Открыть проект…").size(FONT_UI))
                 .width(Length::Fixed(204.0))
                 .padding([9, 10])
                 .style(ui_btn_style(false))
@@ -6072,15 +6145,18 @@ impl App {
 
         let content = row![actions, panel].spacing(42).height(Length::Fill);
         let footer = row![
-            horizontal_space(),
-            button(text("Настройки").size(FONT_UI))
-                .width(Length::Fixed(132.0))
+            text(self.status.as_str()).size(FONT_SMALL).color(pal_text()).width(Length::Fill),
+            button(text(if is_dark() { "Включить светлую тему" } else { "Включить тёмную тему" }).size(FONT_UI))
+                .width(Length::Shrink)
                 .padding([9, 10])
                 .style(ui_btn_style(false))
                 .on_press(Message::Tool(Tool::ToggleTheme)),
         ];
         let layout = column![
-            container(text("Writer World").size(24).color(pal_text())).width(Length::Fill).center_x(Length::Fill),
+            column![
+                text("Writer World").size(24).color(pal_text()),
+                text("Редактор историй · Текст, доска сюжета и мир в одном проекте").size(FONT_UI).color(pal_muted()),
+            ].spacing(3),
             content,
             footer,
         ]
@@ -6246,9 +6322,9 @@ impl App {
                 entries.push(("Вписать карту".into(), Message::MapFitAll));
             }
             CtxMenu::PagesEmpty => {
-                entries.push(("Создать файл".into(), Message::TreeAction(TreeAction::NewPage)));
+                entries.push(("Создать страницу".into(), Message::TreeAction(TreeAction::NewPage)));
                 entries.push(("Создать папку".into(), Message::TreeAction(TreeAction::NewFolder)));
-                entries.push(("Создать пространство".into(), Message::TreeAction(TreeAction::NewSpace)));
+                entries.push(("Создать доску сюжета".into(), Message::TreeAction(TreeAction::NewSpace)));
                 entries.push(("Создать карту".into(), Message::TreeAction(TreeAction::NewMap)));
             }
             CtxMenu::WorldEmpty => {
@@ -7383,7 +7459,11 @@ impl App {
                     PaneKind::Editor => "Writer World — Редактор".to_string(),
                 }
             }
-        }).unwrap_or_else(|| "Writer World".to_string())
+        }).unwrap_or_else(|| match &self.project {
+            Some(project) => format!("{} · Writer World", project.db.path().file_stem()
+                .unwrap_or_default().to_string_lossy()),
+            None => "Writer World".to_string(),
+        })
     }
 
     /// Ставит проект в начало списка недавних и сохраняет настройки.
@@ -7395,6 +7475,11 @@ impl App {
         self.settings.save();
     }
 
+    /// Captured editing shortcuts belong to the focused text input, not the manuscript.
+    fn relay_shortcut(latin: &str, status: event::Status) -> bool {
+        matches!(status, event::Status::Ignored) || matches!(latin, "s" | "o" | "n" | "f" | "q")
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         let keys = event::listen_with(|event, status, window_id| {
             if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = &event {
@@ -7404,10 +7489,13 @@ impl App {
                 return Some(Message::SplitEnd(window_id));
             }
             // Сочетания Ctrl+буква определяются по физической клавише, поэтому работают в любой раскладке
-            // (в русской Ctrl+S приходит как «ы»), и доходят до программы даже если их перехватил виджет.
-            if let Event::Keyboard(keyboard::Event::KeyPressed { physical_key, modifiers, text, .. }) = &event {
+            // (в русской Ctrl+S приходит как «ы»). Не дублируем ввод, обработанный полем.
+            if let Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) = &event {
+                if *key == Key::Named(Named::Escape) {
+                    return Some(Message::Key(window_id, key.clone(), *modifiers, None));
+                }
                 if (modifiers.command() || modifiers.control()) && !modifiers.alt() {
-                    if let Some(latin) = latin_from_physical(physical_key) {
+                    if let Some(latin) = latin_from_physical(physical_key).filter(|c| App::relay_shortcut(c, status)) {
                         return Some(Message::Key(window_id, Key::Character(latin.into()), *modifiers, text.as_ref().map(|t| t.to_string())));
                     }
                 }
@@ -7429,8 +7517,9 @@ impl App {
         });
         let window = iced::window::resize_events().map(|(id, size)| Message::WindowResized(id, size.width, size.height));
         let autosave = iced::time::every(Duration::from_millis(100)).map(Message::AutosaveTick);
+        let close_requested = iced::window::close_requests().map(Message::WindowCloseRequested);
         let closed = iced::window::close_events().map(Message::WindowClosed);
-        Subscription::batch([keys, window, autosave, closed])
+        Subscription::batch([keys, window, autosave, close_requested, closed])
     }
 
     /// Панель инструментов в три строки, чтобы все кнопки помещались в окно:
@@ -7965,7 +8054,24 @@ impl App {
                 .width(Length::Fill),
             ).push(hline());
         }
-        content = content.push(self.page_search_field()).push(
+        content = content.push(self.page_search_field());
+        if self.rename_target.is_some() {
+            content = content.push(column![
+                text("Новое название").size(FONT_SMALL).color(pal_muted()),
+                text_input("Название", &self.rename_text)
+                    .id(text_input::Id::new("rename-page")).padding([5, 7]).style(input_style)
+                    .on_input(Message::RenameInput).on_submit(Message::TreeAction(TreeAction::Rename)),
+                row![
+                    text_btn("Сохранить", Message::TreeAction(TreeAction::Rename)),
+                    text_btn("Отмена", Message::RenameCancel),
+                ].spacing(3),
+            ].spacing(3));
+        }
+        if rows.is_empty() && !self.search.trim().is_empty() {
+            list = list.push(text("Ничего не найдено").size(FONT_UI)).push(
+                text_btn("Сбросить поиск", Message::SearchInput(String::new())));
+        }
+        content = content.push(
             mouse_area(scrollable(list).height(Length::Fill))
                 .on_right_press(Message::CtxOpen(CtxMenu::PagesEmpty))
                 .on_enter(Message::HoverPages(true))
@@ -8661,31 +8767,9 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
                                     // Выделенный конец абзаца показывается небольшим выступом справа.
                                     let spans_break = to == usize::MAX && line.last_in_paragraph;
                                     if lo < hi || (spans_break && lo <= line.end) {
-                                        let mut position = line.start;
-                                        let mut advance = 0.0_f32;
-                                        let mut x_lo: Option<f32> = None;
-                                        let mut x_hi: Option<f32> = None;
-                                        for segment in line_segments(paragraph, line.start, line.end) {
-                                            match segment {
-                                                LineSegment::Text { text, style } => {
-                                                    for ch in text.chars() {
-                                                        if position == lo { x_lo = Some(advance); }
-                                                        if position == hi { x_hi = Some(advance); }
-                                                        advance += m.text_width(&ch.to_string(), &style) * s;
-                                                        position += 1;
-                                                    }
-                                                }
-                                                LineSegment::Image { src: _, width, height } => {
-                                                    if position == lo { x_lo = Some(advance); }
-                                                    if position == hi { x_hi = Some(advance); }
-                                                    let (image_width, _) = image_dims(width, height, line.avail);
-                                                    advance += image_width * s;
-                                                    position += 1;
-                                                }
-                                            }
-                                        }
-                                        let start_x = x_lo.unwrap_or(advance);
-                                        let mut end_x = x_hi.unwrap_or(advance);
+                                        let offsets = line_atom_offsets(paragraph, line, &m);
+                                        let start_x = offsets[lo - line.start] * s;
+                                        let mut end_x = offsets[hi - line.start] * s;
                                         if spans_break {
                                             end_x += 6.0 * s;
                                         }
@@ -8703,16 +8787,9 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
                             for segment in line_segments(paragraph, line.start, line.end) {
                                 match segment {
                                     LineSegment::Text { text, style } => {
-                                        let size_pt = style.font_size_pt.unwrap_or(12.0);
                                         let run_height = m.line_height(&style) * s;
                                         let color = style.color.as_deref().map(parse_color).unwrap_or(INK);
-                                        let font = iced::Font {
-                                            weight: if style.bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
-                                            style: if style.italic { iced::font::Style::Italic } else { iced::font::Style::Normal },
-                                            ..doc_font(&style)
-                                        };
-                                        // Рисуем весь отрезок разом: по одной букве интервалы получаются рваными.
-                                        // Shaping::Basic (по умолчанию) без кернинга, поэтому курсор не съезжает.
+                                        let font = doc_font(&style);
                                         let width = m.text_width(&text, &style) * s;
                                         if style.underline {
                                             frame.fill_rectangle(Point::new(x, y + run_height * 0.92), Size::new(width, (1.0 * s).max(1.0)), color);
@@ -8721,8 +8798,9 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
                                             content: text.to_string(),
                                             position: Point::new(x, y),
                                             color,
-                                            size: iced::Pixels(size_pt * 4.0 / 3.0 * s),
+                                            size: iced::Pixels(doc_size(&style) * s),
                                             font,
+                                            shaping: DOC_SHAPING,
                                             ..canvas::Text::default()
                                         });
                                         x += width;
@@ -8794,18 +8872,15 @@ impl<'a> canvas::Program<Message> for PageCanvas<'a> {
                                             match segment {
                                                 LineSegment::Text { text, style } => {
                                                     let color = style.color.as_deref().map(parse_color).unwrap_or(INK);
-                                                    let font = iced::Font {
-                                                        weight: if style.bold { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
-                                                        style: if style.italic { iced::font::Style::Italic } else { iced::font::Style::Normal },
-                                                        ..doc_font(&style)
-                                                    };
+                                                    let font = doc_font(&style);
                                                     let width = m.text_width(&text, &style) * s;
                                                     frame.fill_text(canvas::Text {
                                                         content: text.to_string(),
                                                         position: Point::new(x, y),
                                                         color,
-                                                        size: iced::Pixels(style.font_size_pt.unwrap_or(12.0) * 4.0 / 3.0 * s),
+                                                        size: iced::Pixels(doc_size(&style) * s),
                                                         font,
+                                                        shaping: DOC_SHAPING,
                                                         ..canvas::Text::default()
                                                     });
                                                     x += width;
@@ -10030,6 +10105,168 @@ fn main() -> iced::Result {
 }
 
 #[cfg(test)]
+mod manuscript_saving_tests {
+    use super::*;
+
+    fn project_app() -> (tempfile::TempDir, App, i64, i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ProjectDatabase::open(dir.path().join("Черновик.nw")).unwrap();
+        let first = db.create_page("Глава 1", PageKind::Page, None).unwrap();
+        let second = db.create_page("Глава 2", PageKind::Page, None).unwrap();
+        let (mut app, _open) = App::new();
+        app.project = Some(OpenProject { db, page_id: first });
+        app.main_window_id = Some(iced::window::Id::unique());
+        app.editor = Editor::new(Document::empty());
+        app.refresh_pages();
+        (dir, app, first, second)
+    }
+
+    #[test]
+    fn context_rename_validates_and_only_updates_the_named_row_on_commit() {
+        let (_dir, mut app, first, second) = project_app();
+        let _ = app.update(Message::CtxAction(CtxAction::Rename, second));
+        assert_eq!(app.rename_target, Some(second));
+        assert_eq!(app.rename_text, "Глава 2");
+        let _ = app.update(Message::RenameInput("   ".into()));
+        let _ = app.update(Message::TreeAction(TreeAction::Rename));
+        assert_eq!(app.rename_target, Some(second));
+        assert_eq!(app.row_title(second), "Глава 2");
+        let _ = app.update(Message::RenameInput("  Эпилог ".into()));
+        app.tree_selected = Some(first);
+        let _ = app.update(Message::TreeAction(TreeAction::Rename));
+        assert_eq!(app.rename_target, None);
+        let db = &app.project.as_ref().unwrap().db;
+        assert_eq!(db.get_page(first).unwrap().unwrap().title, "Глава 1");
+        assert_eq!(db.get_page(second).unwrap().unwrap().title, "Эпилог");
+    }
+
+    #[test]
+    fn cancelling_rename_with_escape_does_not_change_the_name_or_draft() {
+        let (_dir, mut app, first, _) = project_app();
+        let id = app.main_window_id.unwrap();
+        let _ = app.update(Message::CtxAction(CtxAction::Rename, first));
+        let _ = app.update(Message::RenameInput("Не сохранять".into()));
+        let _ = app.update(Message::Key(id, Key::Named(Named::Escape), Modifiers::empty(), None));
+        assert_eq!(app.rename_target, None);
+        assert_eq!(app.row_title(first), "Глава 1");
+        assert!(app.editor_dirty_since.is_none());
+    }
+
+    #[test]
+    fn page_search_shortcut_reopens_panel_and_closing_it_restores_tree() {
+        let (_dir, mut app, _, _) = project_app();
+        app.show_pages = false;
+        let id = app.main_window_id.unwrap();
+        let _ = app.update(Message::Key(id, Key::Character("f".into()), Modifiers::CTRL, None));
+        assert!(app.show_pages && app.page_search_open);
+        let _ = app.update(Message::SearchInput("Нет такой главы".into()));
+        assert!(app.sidebar_rows().is_empty());
+        let _ = app.update(Message::TogglePageSearch);
+        assert!(!app.page_search_open && app.search.is_empty());
+        assert_eq!(app.sidebar_rows().len(), 2);
+    }
+
+    #[test]
+    fn missing_recent_project_does_not_create_a_database_or_replace_the_draft() {
+        let (dir, mut app, first, _) = project_app();
+        let missing = dir.path().join("Удалённый проект.nw");
+        app.open_path(missing.clone());
+        assert!(!missing.exists());
+        assert!(app.status.contains("не найден"));
+        assert_eq!(app.project.as_ref().unwrap().page_id, first);
+    }
+
+    #[test]
+    fn project_activation_forgets_old_tabs_filters_and_rename_target() {
+        let (_dir, mut app, first, second) = project_app();
+        app.open_tabs = vec![second];
+        app.page_search_open = true;
+        app.search = "Старая глава".into();
+        app.rename_target = Some(second);
+        app.map_view = true;
+        app.activate_project_page(first);
+        assert_eq!(app.open_tabs, vec![first]);
+        assert_eq!(app.tree_selected, Some(first));
+        assert_eq!(app.rename_target, None);
+        assert!(app.search.is_empty() && !app.page_search_open);
+        assert!(app.active_tab() == TabKind::Editor);
+    }
+
+    #[test]
+    fn focused_input_owns_edit_shortcuts_and_board_typing_cannot_change_manuscript() {
+        for shortcut in ["a", "c", "v", "x", "z"] {
+            assert!(!App::relay_shortcut(shortcut, event::Status::Captured));
+            assert!(App::relay_shortcut(shortcut, event::Status::Ignored));
+        }
+        assert!(App::relay_shortcut("s", event::Status::Captured));
+        let (_dir, mut app, _, _) = project_app();
+        let _ = app.update(Message::EditorPasteText(Some("Рукопись".into())));
+        let before = app.editor.document().to_html();
+        for tab in [TabKind::Board, TabKind::Map] {
+            app.graph_view = tab == TabKind::Board;
+            app.map_view = tab == TabKind::Map;
+            app.on_key(Key::Named(Named::Backspace), Modifiers::empty(), None);
+            app.on_key(Key::Character("я".into()), Modifiers::empty(), Some("я".into()));
+            app.on_key(Key::Character("z".into()), Modifiers::CTRL, None);
+            assert_eq!(app.editor.document().to_html(), before);
+        }
+    }
+
+    #[test]
+    fn reselecting_current_page_preserves_cursor_undo_and_pending_save() {
+        let (_dir, mut app, first, _) = project_app();
+        let _ = app.update(Message::EditorPasteText(Some("Новая строка".into())));
+        let cursor = app.editor.cursor();
+        let pending_save = app.editor_dirty_since;
+        assert!(pending_save.is_some());
+
+        let _ = app.update(Message::SelectTab(first));
+
+        assert_eq!(app.editor.cursor(), cursor);
+        assert_eq!(app.editor_dirty_since, pending_save);
+        assert!(app.editor.undo());
+        assert!(!app.editor.document().to_html().contains("Новая строка"));
+    }
+
+    #[test]
+    fn selecting_another_page_flushes_the_previous_draft() {
+        let (_dir, mut app, first, second) = project_app();
+        let _ = app.update(Message::EditorPasteText(Some("Текст первой главы".into())));
+        let _ = app.update(Message::SelectTab(second));
+
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.page_id, second);
+        assert!(project.db.get_page(first).unwrap().unwrap().content.contains("Текст первой главы"));
+        assert!(!app.editor.document().to_html().contains("Текст первой главы"));
+        assert!(app.editor_dirty_since.is_none());
+    }
+
+    #[test]
+    fn closing_main_window_keeps_the_draft_on_write_error_and_can_retry() {
+        let (_dir, mut app, first, _) = project_app();
+        let id = app.main_window_id.unwrap();
+        let db = &app.project.as_ref().unwrap().db;
+        let db_path = db.path().to_path_buf();
+        db.connection().execute_batch("CREATE TRIGGER reject_test_save BEFORE UPDATE OF content ON pages
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END;").unwrap();
+        let _ = app.update(Message::EditorPasteText(Some("Несохранённый финал".into())));
+
+        let _ = app.update(Message::WindowCloseRequested(id));
+
+        assert!(app.status.starts_with("Окно не закрыто: Ошибка сохранения:"));
+        assert!(app.editor_dirty_since.is_some());
+        assert!(app.editor.document().to_html().contains("Несохранённый финал"));
+
+        app.project.as_ref().unwrap().db.connection()
+            .execute_batch("DROP TRIGGER reject_test_save;").unwrap();
+        let _ = app.update(Message::WindowCloseRequested(id));
+
+        assert!(app.editor_dirty_since.is_none());
+        let reopened = ProjectDatabase::open(&db_path).unwrap();
+        assert!(reopened.get_page(first).unwrap().unwrap().content.contains("Несохранённый финал"));
+    }
+}
+
 #[cfg(test)]
 mod map_connection_tooltip_tests {
     use super::{is_valid_map_hex_color, map_connection_hover_label};

@@ -11,6 +11,10 @@ use crate::html::attr;
 pub trait TextMeasurer {
     /// Ширина текста в px.
     fn text_width(&self, text: &str, style: &CharStyle) -> f32;
+    /// One advance per text atom, in logical order, measured in the full visible run.
+    fn text_advances(&self, text: &str, style: &CharStyle) -> Vec<f32> {
+        text.chars().map(|ch| self.text_width(ch.encode_utf8(&mut [0; 4]), style)).collect()
+    }
     /// Высота строки в px.
     fn line_height(&self, style: &CharStyle) -> f32;
 }
@@ -692,8 +696,7 @@ impl DocumentLayout {
         let lines = self.paragraph_lines();
         let (page, line) = Self::line_for_position(&lines, position)?;
         let offset = position.offset.clamp(line.start, line.end);
-        let widths = atom_widths(paragraph, line.start, offset, m, line.avail);
-        let x = line.x + widths.iter().sum::<f32>();
+        let x = line.x + line_atom_offsets(paragraph, line, m)[offset - line.start];
         Some(CaretRect { page, x, y: line.y, height: line.height })
     }
 
@@ -714,16 +717,7 @@ impl DocumentLayout {
         let Some(Block::Paragraph(paragraph)) = doc.blocks.get(*block) else {
             return None;
         };
-        let widths = atom_widths(paragraph, line.start, line.end, m, line.avail);
-        let mut offset = line.start + widths.len();
-        let mut cursor_x = line.x;
-        for (i, width) in widths.iter().enumerate() {
-            if x < cursor_x + width / 2.0 {
-                offset = line.start + i;
-                break;
-            }
-            cursor_x += width;
-        }
+        let mut offset = line_offset_at(paragraph, line, m, x);
         // На мягком переносе курсор остаётся в конце своей строки, а не в начале следующей.
         if !line.last_in_paragraph && offset >= line.end {
             offset = line.end.saturating_sub(1).max(line.start);
@@ -764,45 +758,42 @@ impl DocumentLayout {
     }
 }
 
-/// Ширины атомов абзаца в диапазоне `[start, end)`.
-fn atom_widths(paragraph: &Paragraph, start: usize, end: usize, m: &dyn TextMeasurer, max_image: f32) -> Vec<f32> {
-    let mut widths = Vec::new();
-    let mut pos = 0usize;
-    for inline in &paragraph.inlines {
-        match inline {
-            Inline::Text { text, style } => {
-                for c in text.chars() {
-                    if pos >= end {
-                        return widths;
-                    }
-                    if pos >= start {
-                        let mut buffer = [0u8; 4];
-                        widths.push(m.text_width(c.encode_utf8(&mut buffer), style));
-                    }
-                    pos += 1;
+/// Positions of the boundaries between atoms, from the left edge of the line.
+pub fn line_atom_offsets(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextMeasurer) -> Vec<f32> {
+    let count = line.end - line.start;
+    let mut offsets = Vec::with_capacity(count + 1);
+    offsets.push(0.0);
+    let mut x = 0.0;
+    for segment in line_segments(paragraph, line.start, line.end) {
+        match segment {
+            LineSegment::Text { text, style } => {
+                let origin = x;
+                for advance in m.text_advances(&text, &style) {
+                    x += advance;
+                    offsets.push(x);
+                }
+                // The next styled run starts at the same shaped width as in the canvas.
+                x = origin + m.text_width(&text, &style);
+                if let Some(last) = offsets.last_mut() {
+                    *last = x;
                 }
             }
-            Inline::Image { width, height, .. } => {
-                if pos >= end {
-                    return widths;
-                }
-                if pos >= start {
-                    widths.push(image_dims(*width, *height, max_image).0);
-                }
-                pos += 1;
-            }
-            Inline::LineBreak => {
-                if pos >= end {
-                    return widths;
-                }
-                if pos >= start {
-                    widths.push(0.0);
-                }
-                pos += 1;
+            LineSegment::Image { width, height, .. } => {
+                x += image_dims(width, height, line.avail).0;
+                offsets.push(x);
             }
         }
     }
-    widths
+    // A hard line break is a document atom, but it has no painted segment or width.
+    offsets.resize(count + 1, x);
+    offsets
+}
+
+fn line_offset_at(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextMeasurer, x: f32) -> usize {
+    let offsets = line_atom_offsets(paragraph, line, m);
+    let x = x - line.x;
+    offsets.windows(2).position(|w| x < (w[0] + w[1]) / 2.0)
+        .map_or(line.end, |index| line.start + index)
 }
 
 /// Сколько абзацев верхнего уровня и атомов в документе (для статуса и тестов).
@@ -946,8 +937,7 @@ impl DocumentLayout {
                             .find(|l| offset >= l.start)
                             .or_else(|| block_layout.lines.first())?;
                         let offset = offset.clamp(line.start, line.end);
-                        let widths = atom_widths(paragraph, line.start, offset, m, line.avail);
-                        let x = line.x + widths.iter().sum::<f32>();
+                        let x = line.x + line_atom_offsets(paragraph, line, m)[offset - line.start];
                         return Some(CaretRect { page: page_index, x, y: line.y, height: line.height });
                     }
                 }
@@ -992,15 +982,5 @@ fn cell_text_offset(
     let Some(line) = line else {
         return 0;
     };
-    let widths = atom_widths(paragraph, line.start, line.end, m, line.avail);
-    let mut offset = line.start + widths.len();
-    let mut cursor_x = line.x;
-    for (i, width) in widths.iter().enumerate() {
-        if x < cursor_x + width / 2.0 {
-            offset = line.start + i;
-            break;
-        }
-        cursor_x += width;
-    }
-    offset
+    line_offset_at(paragraph, line, m, x)
 }

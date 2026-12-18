@@ -5,12 +5,15 @@ edition = "2021"
 description = "Интерфейс Writer World на iced (этап 5, граф сюжета)"
 
 [dependencies]
-iced = { version = "0.13", features = ["canvas", "image", "svg", "tokio", "lazy"] }
+iced = { version = "0.13", features = ["advanced", "canvas", "image", "svg", "tokio", "lazy"] }
 writer-world-core = { path = "../writer-world-core" }
 serde_json = "1"
 rfd = "0.15"
 image = { version = "0.24", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 url = "2.5"
+
+[dev-dependencies]
+tempfile = "3"
 
 # Профиль выпуска без LTO и без panic=abort: иначе каждая сборка заново оптимизирует всё дерево
 # зависимостей (iced, wgpu) и кэш не сохраняется. Удаляем символы из EXE и держим инкрементальность
