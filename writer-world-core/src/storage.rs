@@ -365,6 +365,23 @@ impl ProjectDatabase {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Inserts the copy and its content atomically. Folders are copied without children.
+    pub fn duplicate_page(&self, source_id: i64, title: &str) -> Result<i64> {
+        let inserted = self.conn.execute(
+            "INSERT INTO pages(parent_id, node_type, title, content, sort_order)
+             SELECT source.parent_id, source.node_type, ?2,
+                    CASE WHEN source.node_type = 'folder' THEN '' ELSE source.content END,
+                    (SELECT COALESCE(MAX(sibling.sort_order), -1) + 1
+                     FROM pages AS sibling WHERE sibling.parent_id IS source.parent_id)
+             FROM pages AS source WHERE source.id = ?1",
+            params![source_id, title],
+        )?;
+        if inserted == 0 {
+            return Err(Error::validation("Страница для копирования больше не существует."));
+        }
+        Ok(self.conn.last_insert_rowid())
+    }
+
     pub fn update_page(&self, page_id: i64, patch: &PagePatch) -> Result<()> {
         let mut set = SetClause::default();
         set.text("title", &patch.title);

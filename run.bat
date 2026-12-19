@@ -25,7 +25,7 @@ if not exist "target\release\writer-world-app.exe" goto exe_missing
 copy /y "target\release\writer-world-app.exe" "%~dp0WriterWorld.exe" >nul
 if errorlevel 1 goto copy_failed
 
-echo Working-78.98>"%~dp0BUILD_VERSION.txt"
+echo v0.80-beta.8>"%~dp0BUILD_VERSION.txt"
 if errorlevel 1 goto version_failed
 echo.
 echo Done: WriterWorld.exe (Working-78.98)

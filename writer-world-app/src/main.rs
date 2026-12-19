@@ -2484,6 +2484,17 @@ impl App {
                 self.goal_x = None;
             }
             Message::Key(window_id, key, modifiers, text) => {
+                // «Добавить и связать» is a separate overlay, not a CtxMenu.
+                // Keep keyboard shortcuts from acting on the selected source beneath it.
+                if self.main_window_id == Some(window_id) && self.active_tab() == TabKind::Board
+                    && self.board_cable_menu.is_some()
+                {
+                    if key == Key::Named(Named::Escape) {
+                        self.cancel_board_link();
+                        self.status = "Создание связи отменено".into();
+                    }
+                    return Task::none();
+                }
                 if self.rename_target.is_some() {
                     if key == Key::Named(Named::Escape) { self.rename_target = None; }
                 } else if self.main_window_id == Some(window_id) {
@@ -3769,7 +3780,7 @@ impl App {
             if key == Key::Named(Named::Escape) { self.board_preview = None; }
             return;
         }
-        if self.active_tab() == TabKind::Board && key == Key::Named(Named::Escape) && (self.link_mode || self.port_from.is_some() || self.board_cable_menu.is_some()) {
+        if self.active_tab() == TabKind::Board && key == Key::Named(Named::Escape) && (self.link_mode || self.port_from.is_some()) {
             self.cancel_board_link();
             self.status = "Создание связи отменено".into();
             return;
@@ -6082,28 +6093,28 @@ impl App {
             self.status = "Сначала выберите элемент".to_string();
             return;
         };
-        let (id, title, is_folder, parent) =
-            (row.id, format!("{} — копия", row.title), row.is_folder, row.parent_id);
+        let (id, title, is_folder) =
+            (row.id, format!("{} — копия", row.title), row.is_folder);
+        let keep_original_open = self.active_file() == Some(id) && row.kind == RowKind::Page;
+        // The copy must read the latest saved text. Also avoid creating a copy if
+        // a failed save would prevent the subsequent editor switch.
+        if !is_folder && self.editor_dirty_since.is_some() && !self.save_project() {
+            return;
+        }
         let Some(project) = &self.project else {
             return;
         };
-        let kind = if is_folder { PageKind::Folder } else { PageKind::Page };
-        let content = if is_folder {
-            None
-        } else {
-            project.db.get_page(id).ok().flatten().map(|page| page.content)
-        };
-        let result = project.db.create_page(&title, kind, parent);
-        match result {
+        match project.db.duplicate_page(id, &title) {
             Ok(new_id) => {
-                if let Some(content) = content {
-                    let patch = PagePatch { content: Some(content), ..Default::default() };
-                    let _ = project.db.update_page(new_id, &patch);
-                }
                 self.refresh_pages();
-                self.tree_selected = Some(new_id);
-                if !is_folder {
-                    self.select_page(new_id);
+                if keep_original_open {
+                    // Keeping this editor instance also keeps the caret and undo history.
+                    self.status = format!("Создана копия: {title}");
+                } else {
+                    self.tree_selected = Some(new_id);
+                    if !is_folder {
+                        self.select_page(new_id);
+                    }
                 }
             }
             Err(e) => self.status = format!("Не удалось создать копию: {e}"),
@@ -10299,20 +10310,10 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                         menu, screen: Point::new(bounds.x + p.x, bounds.y + p.y),
                     }));
                     let model = Point::new((p.x - self.offset.0) / z, (p.y - self.offset.1) / z);
-                    for group in self.groups() {
-                        let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
-                            (x + self.map.markers[*index].x as f32 * z, y + self.map.markers[*index].y as f32 * z)
-                        });
-                        let center = Point::new(sx / group.len() as f32, sy / group.len() as f32);
-                        let dx = (p.x - self.offset.0) - center.x;
-                        let dy = (p.y - self.offset.1) - center.y;
-                        if dx * dx + dy * dy <= 22.0 * 22.0 {
-                            let ids = group.iter().map(|index| self.map.markers[*index].id.clone()).collect();
-                            return context(CtxMenu::MapCluster(ids));
-                        }
-                    }
-                    if let Some(marker) = self.map.markers.iter().rev().find(|marker| marker_contains(marker, model, self.zoom)) {
-                        return context(CtxMenu::MapMarker(marker.id.clone()));
+                    match self.marker_layout().hit(self, p) {
+                        Some(MapMarkerHit::Cluster(group)) => return context(CtxMenu::MapCluster(self.cluster_ids(group))),
+                        Some(MapMarkerHit::Marker(marker)) => return context(CtxMenu::MapMarker(marker.id.clone())),
+                        None => {}
                     }
                     if let Some(id) = self.route_at(model) {
                         return context(CtxMenu::MapConnection(id.to_owned()));
@@ -10344,24 +10345,17 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(p) = cursor.position_in(bounds) {
                     let m = Point::new((p.x - self.offset.0) / z, (p.y - self.offset.1) / z);
-                    for group in self.groups() {
-                        let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
-                            (x + self.map.markers[*index].x as f32 * z, y + self.map.markers[*index].y as f32 * z)
-                        });
-                        let center = Point::new(sx / group.len() as f32, sy / group.len() as f32);
-                        let dx = (p.x - self.offset.0) - center.x; let dy = (p.y - self.offset.1) - center.y;
-                        if dx * dx + dy * dy <= 22.0 * 22.0 {
-                            let ids = group.iter().map(|index| self.map.markers[*index].id.clone()).collect();
-                            return (event::Status::Captured, Some(Message::MapClusterPress { ids }));
+                    match self.marker_layout().hit(self, p) {
+                        Some(MapMarkerHit::Cluster(group)) => return (event::Status::Captured, Some(Message::MapClusterPress { ids: self.cluster_ids(group) })),
+                        Some(MapMarkerHit::Marker(marker)) => {
+                            let message = Message::MapPress {
+                                id: marker.id.clone(),
+                                dx: m.x - marker.x as f32,
+                                dy: m.y - marker.y as f32,
+                            };
+                            return (event::Status::Captured, Some(message));
                         }
-                    }
-                    if let Some(marker) = self.map.markers.iter().rev().find(|mk| marker_contains(mk, m, self.zoom)) {
-                        let message = Message::MapPress {
-                            id: marker.id.clone(),
-                            dx: m.x - marker.x as f32,
-                            dy: m.y - marker.y as f32,
-                        };
-                        return (event::Status::Captured, Some(message));
+                        None => {}
                     }
                     if !self.linking {
                         if let Some(id) = self.route_at(m) { return (event::Status::Captured, Some(Message::MapContextSelectConnection(id.to_owned()))); }
@@ -10434,9 +10428,12 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
 
         // Наведение показывает название отдельной метки, даже если общие подписи выключены.
         // Координаты курсора переводятся обратно в систему координат карты; модель не меняется.
+        let marker_layout = self.marker_layout();
         let hovered_marker_id = cursor.position_in(bounds).and_then(|screen| {
-            let model = Point::new((screen.x - self.offset.0) / z, (screen.y - self.offset.1) / z);
-            self.map.markers.iter().rev().find(|marker| marker_contains(marker, model, self.zoom)).map(|marker| marker.id.as_str())
+            match marker_layout.hit(self, screen) {
+                Some(MapMarkerHit::Marker(marker)) => Some(marker.id.as_str()),
+                _ => None,
+            }
         });
 
         // Layout, mouse selection and tooltips all use the same screen-space paths.
@@ -10506,14 +10503,8 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
                 .unwrap_or(Point::new(cursor.x-self.offset.0,cursor.y-self.offset.1));
             frame.stroke(&canvas::Path::line(start,end),canvas::Stroke::default().with_color(pal_accent()).with_width(2.5));
         }
-        let cluster_groups = self.groups();
-        let mut clustered: HashSet<usize> = HashSet::new();
-        for group in &cluster_groups {
-            let (sx, sy) = group.iter().fold((0.0f32, 0.0f32), |(x, y), index| {
-                clustered.insert(*index);
-                (x + self.map.markers[*index].x as f32 * z, y + self.map.markers[*index].y as f32 * z)
-            });
-            let center = Point::new(sx / group.len() as f32, sy / group.len() as f32);
+        for (center, group) in &marker_layout.clusters {
+            let center = *center;
             let outer = canvas::Path::circle(center, 20.0);
             let inner = canvas::Path::circle(center, 15.0);
             frame.fill(&outer, Color::from_rgba(0.0, 0.0, 0.0, 0.18));
@@ -10524,7 +10515,7 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         }
 
         for (marker_index, marker) in self.map.markers.iter().enumerate() {
-            if clustered.contains(&marker_index) { continue; }
+            if marker_layout.hidden.contains(&marker_index) { continue; }
             let center = Point::new(marker.x as f32 * z, marker.y as f32 * z);
             let fill = if marker.color.is_empty() {
                 match marker.kind.as_str() {
@@ -10578,15 +10569,57 @@ impl<'a> canvas::Program<Message> for MapCanvas<'a> {
         if state.pan_active { return mouse::Interaction::Grabbing; }
         if self.drawing_mode || self.placing || self.linking { return mouse::Interaction::Crosshair; }
         let model = Point::new((p.x-self.offset.0)/self.zoom, (p.y-self.offset.1)/self.zoom);
-        if self.map.markers.iter().any(|m| marker_contains(m, model, self.zoom)) || self.route_at(model).is_some() { mouse::Interaction::Pointer }
+        if self.marker_layout().hit(self, p).is_some() || self.route_at(model).is_some() { mouse::Interaction::Pointer }
         else { mouse::Interaction::Grab }
     }
 }
 
-impl MapCanvas<'_> {
-    fn groups(&self) -> Vec<Vec<usize>> {
-        if self.linking { Vec::new() } else { map_cluster_groups(self.map,self.zoom,self.selected) }
+enum MapMarkerHit<'a> {
+    Cluster(&'a [usize]),
+    Marker(&'a writer_world_core::map_model::MapMarker),
+}
+
+struct MapMarkerLayout {
+    // Points are zoomed canvas coordinates before the pan offset.
+    clusters: Vec<(Point, Vec<usize>)>,
+    hidden: HashSet<usize>,
+}
+
+impl MapMarkerLayout {
+    fn hit<'a>(&'a self, canvas: &'a MapCanvas<'_>, point: Point) -> Option<MapMarkerHit<'a>> {
+        let local = Point::new(point.x - canvas.offset.0, point.y - canvas.offset.1);
+        // Keep the existing cluster click radius and precedence.
+        for (center, group) in &self.clusters {
+            if (local.x - center.x).powi(2) + (local.y - center.y).powi(2) <= 22.0f32.powi(2) {
+                return Some(MapMarkerHit::Cluster(group));
+            }
+        }
+        let model = Point::new(local.x / canvas.zoom, local.y / canvas.zoom);
+        canvas.map.markers.iter().enumerate().rev()
+            .find(|(index, marker)| !self.hidden.contains(index) && marker_contains(marker, model, canvas.zoom))
+            .map(|(_, marker)| MapMarkerHit::Marker(marker))
     }
+}
+
+impl MapCanvas<'_> {
+    fn marker_layout(&self) -> MapMarkerLayout {
+        let groups = if self.linking { Vec::new() } else { map_cluster_groups(self.map, self.zoom, self.selected) };
+        let mut hidden = HashSet::new();
+        let clusters = groups.into_iter().map(|group| {
+            let (sx, sy) = group.iter().fold((0.0, 0.0), |(x, y), &index| {
+                hidden.insert(index);
+                let marker = &self.map.markers[index];
+                (x + marker.x as f32 * self.zoom, y + marker.y as f32 * self.zoom)
+            });
+            (Point::new(sx / group.len() as f32, sy / group.len() as f32), group)
+        }).collect();
+        MapMarkerLayout { clusters, hidden }
+    }
+
+    fn cluster_ids(&self, group: &[usize]) -> Vec<String> {
+        group.iter().map(|&index| self.map.markers[index].id.clone()).collect()
+    }
+
     fn route_at(&self, model: Point) -> Option<&str> {
         let routes = map_workspace::route_paths(self.map, self.zoom);
         let screen = Point::new(model.x * self.zoom, model.y * self.zoom);
@@ -10971,6 +11004,81 @@ mod manuscript_saving_tests {
     }
 
     #[test]
+    fn duplicate_active_page_copies_pending_formatted_text_and_preserves_undo() {
+        let (_dir, mut app, first, _) = project_app();
+        let _ = app.update(Message::Tool(Tool::Bold));
+        let _ = app.update(Message::EditorPasteText(Some("Новая строка".into())));
+        let expected = app.editor.document().to_html();
+        let cursor = app.editor.cursor();
+        assert!(app.editor.document().plain_text().contains("Новая строка"));
+        assert!(expected.contains("font-weight:700"), "{expected}");
+        assert!(app.editor_dirty_since.is_some());
+        assert!(!app.project.as_ref().unwrap().db.get_page(first).unwrap().unwrap().content.contains("Новая строка"));
+
+        let _ = app.update(Message::CtxAction(CtxAction::Duplicate, first));
+
+        let project = app.project.as_ref().unwrap();
+        let copy = project.db.list_pages().unwrap().into_iter()
+            .find(|page| page.title == "Глава 1 — копия").unwrap();
+        assert_eq!(copy.content, expected);
+        assert_eq!(project.db.get_page(first).unwrap().unwrap().content, expected);
+        assert_eq!(project.page_id, first);
+        assert_eq!(app.editor.cursor(), cursor);
+        assert!(app.editor_dirty_since.is_none());
+        let _ = app.update(Message::Tool(Tool::Undo));
+        assert!(!app.editor.document().plain_text().contains("Новая строка"));
+        let _ = app.update(Message::Tool(Tool::Redo));
+        assert_eq!(app.editor.document().to_html(), expected);
+    }
+
+    #[test]
+    fn duplicate_active_page_keeps_draft_with_no_copy_if_source_save_fails() {
+        let (_dir, mut app, first, _) = project_app();
+        let _ = app.update(Message::EditorPasteText(Some("Несохранённая глава".into())));
+        let expected = app.editor.document().to_html();
+        let pending_save = app.editor_dirty_since;
+        assert!(pending_save.is_some());
+        let db = &app.project.as_ref().unwrap().db;
+        db.connection().execute_batch("CREATE TRIGGER reject_test_duplicate_save BEFORE UPDATE OF content ON pages
+            BEGIN SELECT RAISE(ABORT, 'test write failure'); END;").unwrap();
+
+        let _ = app.update(Message::CtxAction(CtxAction::Duplicate, first));
+
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.db.list_pages().unwrap().len(), 2);
+        assert_eq!(project.page_id, first);
+        assert_eq!(app.editor.document().to_html(), expected);
+        assert_eq!(app.editor_dirty_since, pending_save);
+        assert!(app.status.starts_with("Ошибка сохранения:"));
+
+        project.db.connection().execute_batch("DROP TRIGGER reject_test_duplicate_save;").unwrap();
+        let _ = app.update(Message::CtxAction(CtxAction::Duplicate, first));
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.db.list_pages().unwrap().len(), 3);
+        assert_eq!(project.db.get_page(first).unwrap().unwrap().content, expected);
+        assert!(app.editor_dirty_since.is_none());
+    }
+
+    #[test]
+    fn duplicate_active_page_does_not_create_empty_row_if_copy_insert_fails() {
+        let (_dir, mut app, first, _) = project_app();
+        let _ = app.update(Message::EditorPasteText(Some("Текст главы".into())));
+        let expected = app.editor.document().to_html();
+        let db = &app.project.as_ref().unwrap().db;
+        db.connection().execute_batch("CREATE TRIGGER reject_test_duplicate_insert BEFORE INSERT ON pages
+            BEGIN SELECT RAISE(ABORT, 'test insert failure'); END;").unwrap();
+
+        let _ = app.update(Message::CtxAction(CtxAction::Duplicate, first));
+
+        let project = app.project.as_ref().unwrap();
+        assert_eq!(project.db.list_pages().unwrap().len(), 2);
+        assert_eq!(project.page_id, first);
+        assert_eq!(project.db.get_page(first).unwrap().unwrap().content, expected);
+        assert_eq!(app.editor.document().to_html(), expected);
+        assert!(app.status.starts_with("Не удалось создать копию:"));
+    }
+
+    #[test]
     fn closing_main_window_keeps_the_draft_on_write_error_and_can_retry() {
         let (_dir, mut app, first, _) = project_app();
         let id = app.main_window_id.unwrap();
@@ -11120,7 +11228,7 @@ mod map_marker_editor_feedback_tests {
 
 #[cfg(test)]
 mod map_cluster_tests {
-    use super::{map_cluster_groups, map_pan_offset};
+    use super::*;
     use writer_world_core::map_model::{MapData, MapMarker};
 
     fn marker(id: &str, x: f64, y: f64) -> MapMarker {
@@ -11128,6 +11236,75 @@ mod map_cluster_tests {
             id: id.to_string(), title: id.to_string(), kind: "location".to_string(),
             color: String::new(), image_path: String::new(), x, y,
         }
+    }
+
+    #[test]
+    fn clustered_canvas_only_picks_rendered_targets() {
+        let map = MapData {
+            markers: vec![
+                marker("a", 100.0, 100.0), marker("b", 150.0, 100.0),
+                marker("c", 200.0, 100.0), marker("visible", 300.0, 100.0),
+            ],
+            ..MapData::default()
+        };
+        let canvas = MapCanvas {
+            map: &map,
+            selected: None,
+            multi: &HashSet::new(),
+            zoom: 1.0,
+            offset: (17.0, 23.0),
+            show_labels: false,
+            name_preview: None,
+            placing: false,
+            linking: false,
+            link_from: None,
+            selected_route: None,
+            viewport: &std::cell::Cell::new(None),
+            drawing_mode: false,
+            drawing_preview: &[],
+            image_handles: &HashMap::new(),
+            world_object_names: &HashMap::new(),
+        };
+        let bounds = Rectangle { x: 30., y: 40., width: 500., height: 300. };
+        let cursor = |x: f32| mouse::Cursor::Available(Point::new(x + 47., 163.));
+        let click = |canvas: &MapCanvas<'_>, state: &mut MapCanvasState, button, x| {
+            canvas::Program::update(
+                canvas, state, canvas::Event::Mouse(mouse::Event::ButtonPressed(button)), bounds, cursor(x),
+            )
+        };
+
+        // Three chained markers draw one badge centered on b; a and c are
+        // outside the badge's hit circle and do not have their own targets.
+        let mut state = MapCanvasState::default();
+        for x in [100., 200.] {
+            assert_eq!(canvas::Program::mouse_interaction(&canvas, &state, bounds, cursor(x)), mouse::Interaction::Grab);
+            assert!(matches!(click(&canvas, &mut state, mouse::Button::Right, x),
+                (event::Status::Captured, Some(Message::MapContextAt {
+                    menu: CtxMenu::MapEmpty { x: model_x, y: model_y }, ..
+                })) if model_x == f64::from(x) && model_y == 100.));
+            for _ in 0..2 {
+                assert!(matches!(click(&canvas, &mut state, mouse::Button::Left, x),
+                    (event::Status::Captured, None)));
+                assert!(state.pan_active);
+                let _ = canvas::Program::update(&canvas, &mut state,
+                    canvas::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), bounds, cursor(x));
+            }
+        }
+
+        assert_eq!(canvas::Program::mouse_interaction(&canvas, &state, bounds, cursor(150.)), mouse::Interaction::Pointer);
+        assert!(matches!(click(&canvas, &mut state, mouse::Button::Left, 150.),
+            (event::Status::Captured, Some(Message::MapClusterPress { ids })) if ids == ["a", "b", "c"]));
+        assert!(matches!(click(&canvas, &mut state, mouse::Button::Right, 150.),
+            (event::Status::Captured, Some(Message::MapContextAt {
+                menu: CtxMenu::MapCluster(ids), ..
+            })) if ids == ["a", "b", "c"]));
+        assert!(matches!(click(&canvas, &mut state, mouse::Button::Left, 300.),
+            (event::Status::Captured, Some(Message::MapPress { id, .. })) if id == "visible"));
+
+        // Linking intentionally reveals individual markers again.
+        let linking = MapCanvas { linking: true, ..canvas };
+        assert!(matches!(click(&linking, &mut state, mouse::Button::Left, 100.),
+            (event::Status::Captured, Some(Message::MapPress { id, .. })) if id == "a"));
     }
 
     #[test]

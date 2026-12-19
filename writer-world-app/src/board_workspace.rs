@@ -512,6 +512,46 @@ mod tests {
     }
 
     #[test]
+    fn cable_popup_keeps_board_shortcuts_from_changing_selection_or_project() {
+        let (_dir, mut a, board) = app();
+        let db = &a.project.as_ref().unwrap().db;
+        let src = db.create_board_card(board, "Начало", "scene", 0., 0.).unwrap();
+        let other = db.create_board_card(board, "Другая сцена", "scene", 400., 0.).unwrap();
+        let edge = db.create_board_connection(board, other, src, &ConnectionSpec::default()).unwrap();
+        a.load_graph();
+        let window = iced::window::Id::unique();
+        a.main_window_id = Some(window);
+        let before = changes(&a);
+
+        for finish in [Message::Key(window, Key::Named(Named::Escape), Modifiers::empty(), None),
+            Message::GraphCableSpawn("ending")]
+        {
+            run(&mut a, Message::GraphPortPress { id: src, anchor: "right" });
+            run(&mut a, Message::GraphMove { x: 710., y: 360. });
+            run(&mut a, Message::GraphDrop { x: 710., y: 360. });
+            assert!(a.board_cable_menu.is_some());
+            for (key, modifiers) in [
+                (Key::Named(Named::Delete), Modifiers::empty()),
+                (Key::Named(Named::Backspace), Modifiers::empty()),
+                (Key::Character("a".into()), Modifiers::CTRL),
+                (Key::Named(Named::Delete), Modifiers::CTRL),
+            ] {
+                run(&mut a, Message::Key(window, key, modifiers, None));
+                assert!(a.board_cable_menu.is_some());
+                assert_eq!(a.board_multi, HashSet::from([src]));
+                assert_eq!(changes(&a), before);
+            }
+            run(&mut a, finish);
+            assert!(a.board_cable_menu.is_none());
+            assert!(a.graph_cards.iter().any(|card| card.id == src));
+            assert!(a.graph_cards.iter().any(|card| card.id == other));
+            assert!(a.graph_edges.iter().any(|link| link.id == edge));
+        }
+        assert_eq!(a.graph_cards.len(), 3);
+        assert_eq!(a.graph_edges.len(), 2);
+    }
+
+    #[test]
     fn dropping_on_blank_only_prepares_intent_then_creates_atomically_without_moving_camera() {
         let (d,mut a,b)=app();
         let db=&a.project.as_ref().unwrap().db;
@@ -519,6 +559,8 @@ mod tests {
         a.load_graph(); a.board_zoom=0.46; a.graph_offset=(-75.,97.);
         let at=Point::new(710.,360.);
         let before=changes(&a);
+        let window = iced::window::Id::unique();
+        a.main_window_id = Some(window);
         for _ in 0..2 {
             run(&mut a,Message::GraphPortPress{id:src,anchor:"right"});
             run(&mut a,Message::GraphMove{x:at.x,y:at.y});
@@ -526,7 +568,7 @@ mod tests {
             assert!(a.board_cable_menu.is_some());
             assert_eq!(changes(&a),before);
             if a.status.contains("Выберите") && a.graph_cards.len()==1 {
-                a.on_key(Key::Named(Named::Escape),Modifiers::empty(),None);
+                run(&mut a, Message::Key(window, Key::Named(Named::Escape), Modifiers::empty(), None));
                 assert!(a.board_cable_menu.is_none()); assert_eq!(changes(&a),before);
             }
         }
