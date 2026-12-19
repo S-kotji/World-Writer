@@ -301,3 +301,21 @@ fn edited_document_survives_html_round_trip() {
     let doc = ed.into_document();
     assert_eq!(Document::from_html(&doc.to_html()), doc);
 }
+
+#[test]
+fn cursor_color_reflects_pending_typing_color_without_rewriting_existing_text() {
+    use writer_world_core::{document::Document, editor::{Editor, Position}};
+    let mut editor = Editor::new(Document::from_html("<p>Plain</p>"));
+    let old_text = editor.document().to_html();
+    assert_eq!(editor.cursor_color(), None);
+    editor.set_color(Some("#e53935"));
+    assert_eq!(editor.cursor_color().as_deref(), Some("#e53935"));
+    assert_eq!(editor.document().to_html(), old_text);
+    editor.set_color(None);
+    assert_eq!(editor.cursor_color(), None);
+    editor.set_color(Some("#e53935"));
+    editor.insert_text("A");
+    assert!(editor.document().to_html().contains("#e53935"));
+    editor.set_cursor(Position { block: 0, offset: 4 }, false);
+    assert_eq!(editor.cursor_color(), None);
+}

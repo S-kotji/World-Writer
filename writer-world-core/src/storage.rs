@@ -124,17 +124,20 @@ impl SetClause {
         }
     }
 
-    fn run(mut self, conn: &Connection, table: &str, id: i64, touch_updated_at: bool) -> Result<()> {
+    fn run(self, conn: &Connection, table: &str, id: i64, touch_updated_at: bool) -> Result<()> {
         if self.sets.is_empty() {
             return Ok(());
         }
+        self.run_affected(conn, table, id, touch_updated_at).map(|_| ())
+    }
+
+    fn run_affected(mut self, conn: &Connection, table: &str, id: i64, touch_updated_at: bool) -> Result<usize> {
         if touch_updated_at {
             self.sets.push("updated_at = CURRENT_TIMESTAMP".to_string());
         }
         self.vals.push(Value::Integer(id));
         let sql = format!("UPDATE {table} SET {} WHERE id = ?", self.sets.join(", "));
-        conn.execute(&sql, params_from_iter(self.vals.iter()))?;
-        Ok(())
+        Ok(conn.execute(&sql, params_from_iter(self.vals.iter()))?)
     }
 }
 
@@ -375,7 +378,13 @@ impl ProjectDatabase {
         if let Some(kind) = patch.node_type {
             set.push("node_type", Value::Text(kind.as_str().to_string()));
         }
-        set.run(&self.conn, "pages", page_id, true)
+        if set.sets.is_empty() {
+            return Ok(());
+        }
+        if set.run_affected(&self.conn, "pages", page_id, true)? == 0 {
+            return Err(Error::validation("Страница для сохранения больше не существует."));
+        }
+        Ok(())
     }
 
     fn sibling_ids(&self, parent: Option<i64>) -> Result<Vec<i64>> {

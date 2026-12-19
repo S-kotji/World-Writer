@@ -638,6 +638,12 @@ impl Parser {
         } else {
             None
         };
+        // A paragraph can be both a numbered/bulleted item and a chapter heading.
+        // Old Qt and WorldWriter list items without our attribute stay plain list items.
+        let heading = heading.or_else(|| {
+            list?;
+            attr(attrs, "data-ww-heading")?.parse::<u8>().ok().filter(|level| (1..=6).contains(level))
+        });
         let mut style = paragraph_style(attrs);
         if name == "blockquote" && style.margin_left.is_none() {
             style.margin_left = Some(24.0);
@@ -1007,6 +1013,9 @@ fn write_list_item(out: &mut String, paragraph: &Paragraph, info: ListInfo, stac
         open_list(out, stack, info.kind);
     }
     out.push_str("<li");
+    if let Some(level @ 1..=6) = paragraph.heading {
+        out.push_str(&format!(" data-ww-heading=\"{level}\""));
+    }
     if let Some(align) = paragraph.style.align {
         out.push_str(&format!(" align=\"{}\"", align.css_name()));
     }

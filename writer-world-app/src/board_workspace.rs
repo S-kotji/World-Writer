@@ -20,6 +20,12 @@ fn nearest_card_port(card: &BoardCard, at: Point) -> (f32, &'static str) {
     }).min_by(|a,b|a.0.total_cmp(&b.0)).expect("four anchors")
 }
 
+pub(super) fn nearest_card_side(card:&BoardCard,at:Point)->&'static str {nearest_card_port(card,at).1}
+pub(super) fn near_card(card:&BoardCard,at:Point,zoom:f32)->bool {
+    Rectangle::new(Point::new(card.x as f32,card.y as f32),card_size(card))
+        .expand(20./zoom.max(0.01)).contains(at)
+}
+
 fn visible_gap_port(cards: &[BoardCard], at: Point, radius: f32) -> Option<(i64,&'static str)> {
     let mut best = None::<(f32,i64,&'static str)>;
     for (index,card) in cards.iter().enumerate().rev() {
@@ -120,6 +126,10 @@ pub(super) fn link_candidate(cards: &[BoardCard], edges: &[BoardConnection], src
     if source.card_type == "ending" { return Err("Из финала не должно быть переходов".into()); }
     if source.card_type == "condition" && kind == "next" { return Err("У условия уже есть ветки «Да» и «Нет»".into()); }
     let label = if kind == "choice" {
+        if board_options::can_grow(source,cards,edges).is_err() &&
+            board_options::unbound_count(source,cards,edges)==0 {
+            return Err("У карточки уже десять вариантов".into());
+        }
         let values = card_field_values(&source.extra_json);
         let options = normalize_choice_options(values.get("choice_options").unwrap_or(&Value::Null));
         let next = options.iter().find(|o| !edges.iter().any(|e| {
@@ -159,7 +169,7 @@ pub(super) fn effective_choice_label(edge:&BoardConnection,target:&BoardCard)->S
 pub(super) fn is_edit(m:&Message)->bool {
     use Message::*;
     matches!(m, GraphPress{..}|GraphPortPress{..}|BoardChoicePortPress{..}|BoardCardAction{..}|BoardNoteEdit(_)|GraphCableLeave|GraphCableSpawn(_)|GraphCableCancel|GraphRelease|GraphDrop{..}|GraphMove{..}|GraphBandStart{..}|
-        DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
+        BoardAddOption(_)|BoardEditOption(_,_)|DeleteSelectedEdge|OpenCardEdit|CardEditSave|CardEditCancel|BoardSetCardType{..}|BoardSetEdgeType{..}|
         BoardSetEdgeAnchors{..}|BoardEdgeLabelOpen(_)|EdgeLabelSave|BoardAddCard(_)|DialogueImportCreate|VarAdd|VarSave|VarDelete(_)|
         BoardQuickAdd{..}|BoardQuickRename(_)|BoardQuickEditAnswer(_)|BoardQuickTitle(_)|BoardQuickTitleDone|BoardQuickAnswer(_)|BoardQuickSave|BoardQuickCancel|
         CtxAction(super::CtxAction::ObjAddToBoard|super::CtxAction::BoardDelete|super::CtxAction::BoardLinkSelectedWorld|super::CtxAction::BoardUnlinkWorld,_)|
@@ -273,29 +283,25 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center).spacing(8).into();
         }
         if self.graph_cards.is_empty() { return Row::new().into(); }
-        let bar = row![
-            text_btn("Пройти историю",Message::BoardPlayOpen).style(ui_btn_style(true)),
-            text_btn(if self.board_author.more { "Скрыть инструменты" } else { "Инструменты" },Message::BoardMore),
-        ].spacing(6).wrap();
-        if !self.board_author.more { return bar.into(); }
-        let add = pick_list(STORY_NODE_TYPES.iter().map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
-            let k = STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
-            Message::BoardAddCard(k.into())
-        }).placeholder("Отдельная карточка…").width(Length::Fixed(170.)).padding([5,8]).style(combo_style).menu_style(combo_menu_style);
-        let mut tools = row![
-            text_btn("Проверить связи",Message::Tool(Tool::FlowValidate)),
-            text_btn("Вся доска",Message::BoardFit),
-            text_btn("Связать существующие",Message::Tool(Tool::Link)).style(ui_btn_style(self.link_mode)),
-            add,
-            text_btn("Расставить узлы",Message::Tool(Tool::FlowLayout)),
+        let ib = |bytes,hint,message,active| outlined_icon_button(bytes,hint,message,active,TOOL_BTN,TOOL_BTN);
+        let mut bar = row![
+            ib(include_bytes!("../assets/icons/board-play.svg"),"Пройти историю",Message::BoardPlayOpen,false),
+            ib(include_bytes!("../assets/icons/072-plot-check.svg"),"Проверить связи",Message::Tool(Tool::FlowValidate),false),
+            ib(ICON_LINK_CARDS,"Связать существующие карточки",Message::Tool(Tool::Link),self.link_mode),
+            ib(ICON_VIEW_GRID,"Показать всю доску",Message::BoardFit,false),
+            ib(include_bytes!("../assets/icons/074-plot-auto-layout.svg"),"Расставить узлы",Message::Tool(Tool::FlowLayout),false),
             board_tool_button(Tool::BoardZoomOut,false),
-            text_btn(format!("{}%",(self.board_zoom*100.).round() as i32),Message::Tool(Tool::BoardZoomReset)),
+            tip(text_btn(format!("{}%",(self.board_zoom*100.).round() as i32),Message::Tool(Tool::BoardZoomReset)), "Сбросить масштаб",tooltip::Position::Bottom),
             board_tool_button(Tool::BoardZoomIn,false),
-        ].spacing(5);
-        if self.selected.and_then(|id|self.graph_cards.iter().find(|c|c.id==id)).is_some_and(|c|c.card_type=="choice") {
-            tools = tools.push(text_btn("Создать сцены для указанных ответов",Message::Tool(Tool::ChoiceBranches)));
+            ib(ICON_CARD_NEW,"Добавить отдельную карточку",Message::BoardMore,self.board_author.more)
+        ].spacing(5).align_y(iced::alignment::Vertical::Center);
+        if self.board_author.more {
+            bar=bar.push(pick_list(STORY_NODE_TYPES.iter().map(|i|i.title).collect::<Vec<_>>(),None::<&str>,|label|{
+                let k=STORY_NODE_TYPES.iter().find(|i|i.title==label).map_or("scene",|i|i.key);
+                Message::BoardAddCard(k.into())
+            }).placeholder("Тип карточки…").padding([5,8]).style(combo_style).menu_style(combo_menu_style));
         }
-        column![bar,tools.wrap()].spacing(5).into()
+        bar.wrap().into()
     }
     fn board_cable_popup<'a>(&self, graph: Element<'a,Message>, menu: BoardCableMenu) -> Element<'a,Message> {
         use iced::widget::vertical_space;
@@ -331,7 +337,7 @@ impl App {
                 .padding(12).center_x(Length::Fill).center_y(Length::Fill))
                 .on_right_press(Message::CtxOpen(CtxMenu::BoardEmpty)).into();
         }
-        let graph = clipped_canvas(GraphCanvas {
+        let graph = crate::clipped_canvas::ordered_clipped_canvas(GraphCanvas {
             viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
             pan_active:self.graph_pan_last.is_some(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,
@@ -396,6 +402,79 @@ mod tests {
     }
     fn changes(a:&App)->i64 { a.project.as_ref().unwrap().db.connection().query_row("select total_changes()",[],|r|r.get(0)).unwrap() }
     fn run(a:&mut App,m:Message) {let _=a.update(m);}
+    #[test]
+    fn context_edge_delete_keeps_the_unrelated_selected_card_in_a_legacy_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Старая доска.nw");
+        let (board, page, from, to, unrelated, edge) = {
+            let db = ProjectDatabase::open(&path).unwrap();
+            let board = db.get_default_board().unwrap().unwrap().id;
+            let page = db.create_page("Рукопись", PageKind::Page, None).unwrap();
+            let from = db.create_board_card(board, "Вход", "scene", 0., 0.).unwrap();
+            let to = db.create_board_card(board, "Финал", "ending", 480., 0.).unwrap();
+            let unrelated = db.create_board_card(board, "Несвязанная заметка", "note", 0., 300.).unwrap();
+            let edge = db.create_board_connection(board, from, to, &ConnectionSpec {
+                connection_type: "arrow".into(), label: "Дальше".into(), ..Default::default()
+            }).unwrap();
+            db.connection().execute_batch("ALTER TABLE board_connections DROP COLUMN source_anchor;
+                                            ALTER TABLE board_connections DROP COLUMN target_anchor;
+                                            UPDATE project_meta SET value='1' WHERE key='schema_version';").unwrap();
+            (board, page, from, to, unrelated, edge)
+        };
+        let db = ProjectDatabase::open(&path).unwrap();
+        let (mut a, _) = App::new();
+        a.project = Some(OpenProject { db, page_id: page });
+        a.refresh_pages();
+        a.show_tab(TabKind::Board);
+        assert_eq!(a.graph_edges[0].source_anchor, "right");
+        a.graph_press(unrelated, 15., 15.);
+        run(&mut a, Message::GraphRelease);
+        run(&mut a, Message::CtxOpen(CtxMenu::BoardEdge(edge)));
+        let delete = a.context_entries().unwrap().into_iter()
+            .find(|(label, _)| label == "Удалить связь").unwrap().1;
+        run(&mut a, delete);
+        assert!(a.graph_edges.is_empty());
+        assert!(a.ctx.is_none());
+        assert_eq!(a.status, "Связь удалена");
+        drop(a);
+        let db = ProjectDatabase::open(&path).unwrap();
+        assert_eq!(db.list_board_cards(board).unwrap().iter().map(|c| c.id).collect::<Vec<_>>(), [from, to, unrelated]);
+        assert!(db.list_board_connections(board).unwrap().is_empty());
+    }
+
+    #[test]
+    fn card_context_preserves_an_explicit_group_and_replaces_it_outside() {
+        let (_dir, mut a, board) = app();
+        let db = &a.project.as_ref().unwrap().db;
+        let left = db.create_board_card(board, "Первая", "scene", 0., 0.).unwrap();
+        let middle = db.create_board_card(board, "Вторая", "scene", 420., 0.).unwrap();
+        let right = db.create_board_card(board, "Третья", "scene", 840., 0.).unwrap();
+        let edge = db.create_board_connection(board, left, middle, &ConnectionSpec::default()).unwrap();
+        a.load_graph();
+        a.graph_press(left, 15., 15.);
+        run(&mut a, Message::GraphRelease);
+        a.modifiers = Modifiers::CTRL;
+        a.graph_press(middle, 15., 15.);
+        a.modifiers = Modifiers::empty();
+        run(&mut a, Message::CtxOpen(CtxMenu::BoardCard(middle)));
+        assert_eq!(a.board_multi, HashSet::from([left, middle]));
+        run(&mut a, Message::CtxOpen(CtxMenu::BoardCard(right)));
+        assert_eq!(a.board_multi, HashSet::from([right]));
+        run(&mut a, Message::CtxClose);
+        a.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
+        assert_eq!(a.graph_cards.iter().map(|c| c.id).collect::<Vec<_>>(), [left, middle]);
+        assert_eq!(a.graph_edges[0].id, edge);
+
+        a.graph_press(left, 15., 15.);
+        run(&mut a, Message::GraphRelease);
+        a.modifiers = Modifiers::CTRL;
+        a.graph_press(middle, 15., 15.);
+        a.modifiers = Modifiers::empty();
+        a.on_key(Key::Named(Named::Delete), Modifiers::empty(), None);
+        assert!(a.graph_cards.is_empty());
+        assert!(a.graph_edges.is_empty());
+    }
+
     #[test]
     fn drag_preserves_grabbed_side_and_snaps_outside_target_at_scaled_zoom() {
         let (_d,mut a,b)=app();

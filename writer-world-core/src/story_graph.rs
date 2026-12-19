@@ -47,6 +47,20 @@ pub fn is_story_node_type(key: &str) -> bool {
     story_node_type(key).is_some()
 }
 
+/// No migration: a legacy jump keeps its original semantics until the writer
+/// explicitly adds a choice. Merely opening an old board never promotes it.
+pub fn is_answer_card(card: &BoardCard) -> bool {
+    card.card_type == "choice" || (card.card_type == "jump" &&
+        card.extra_json.contains("choice_jump") &&
+        parse_extra(card).get("choice_jump").and_then(Value::as_bool) == Some(true))
+}
+
+/// Explicitly appended answers follow all existing rows (including legacy
+/// routes represented by edges alone). Never rename/rewrite an original edge
+/// just to get its position into an ordered list.
+pub const ANSWER_TAIL_KEY: &str = "ww_appended_answers";
+
+pub const MAX_AUTHORED_ANSWERS: usize = 10;
 /// Свежий набор редактируемых полей для узла (каждый вызов даёт независимую копию).
 pub fn initial_story_fields(node_type: &str) -> Map<String, Value> {
     let value = match node_type {
@@ -309,6 +323,7 @@ pub fn infer_connection_type(source_card: &BoardCard, existing: &[BoardConnectio
                 "next"
             }
         }
+        "jump" if is_answer_card(source_card) => "choice",
         "jump" => "jump",
         _ => "next",
     }
@@ -518,7 +533,7 @@ pub fn validate_story_flow(
         let node_edges: Vec<&BoardConnection> = outgoing.get(&card.id).cloned().unwrap_or_default();
         let extra = parse_extra(card);
 
-        if node_type == "choice" {
+        if is_answer_card(card) {
             if node_edges.len() < 2 {
                 findings.push(finding(Level::Warning, format!("«{title}»: у выбора должно быть минимум два исхода.")));
             }

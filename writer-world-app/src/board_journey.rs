@@ -19,6 +19,7 @@ pub(super) enum BoardInlineAction {
 #[derive(Default)]
 pub(super) struct BoardAuthor {
     pub more: bool,
+    pub(super) option: Option<board_options::OptionDraft>,
     quick: Option<QuickEdit>,
 }
 
@@ -32,7 +33,7 @@ pub(super) fn focus_quick_title() -> Task<Message> {
     text_input::focus(TITLE_INPUT).chain(text_input::select_all(TITLE_INPUT))
 }
 
-fn focus_quick_answer() -> Task<Message> {
+pub(super) fn focus_quick_answer() -> Task<Message> {
     text_input::focus(ANSWER_INPUT).chain(text_input::select_all(ANSWER_INPUT))
 }
 
@@ -45,6 +46,7 @@ pub(super) fn leaves_inline_edit(message: &Message) -> bool {
     matches!(message,
         Message::GraphPress { .. } | Message::GraphBandStart { .. } | Message::GraphPortPress { .. }
         | Message::EdgePress { .. } | Message::GraphTerminalPort(_) | Message::CtxOpen(_) | Message::OpenCardEdit
+        | Message::BoardContextAt { .. }
         | Message::BoardAddCard(_) | Message::BoardPlayOpen | Message::BoardEdgeLabelOpen(_)
         | Message::Tool(Tool::FlowValidate | Tool::Graph | Tool::MapView)
         | Message::MenuItem(Tool::FlowValidate | Tool::Graph | Tool::MapView)
@@ -75,7 +77,7 @@ fn named_choice_routes<'a>(
     source: &'a BoardCard, label: &'a str,
 ) -> impl Iterator<Item = (i64, i64)> + 'a {
     edges.iter().filter_map(move |edge| {
-        if edge.source_card_id != source.id || edge.board_id != source.board_id { return None; }
+        if edge.source_card_id != source.id || edge.board_id != source.board_id || (source.card_type=="jump" && !matches!(edge.connection_type.as_str(),"jump"|"choice")) { return None; }
         let target = cards.iter().find(|c| c.id == edge.target_card_id && c.board_id == edge.board_id
             && story_node_type(&c.card_type).is_some())?;
         same_answer(&board_workspace::effective_choice_label(edge, target), label)
@@ -87,7 +89,7 @@ fn named_choice_routes<'a>(
 fn unbound_choice(
     cards: &[BoardCard], edges: &[BoardConnection], source: i64, label: &str,
 ) -> Result<String, String> {
-    let source = cards.iter().find(|c| c.id == source && c.card_type == "choice")
+    let source = cards.iter().find(|c| c.id == source && is_answer_card(c))
         .ok_or("Исходный выбор больше не существует")?;
     if named_choice_routes(cards, edges, source, label).next().is_some() {
         return Err("У этого ответа уже есть продолжение. Откройте его по ответу.".into());
@@ -119,7 +121,14 @@ fn named_choice_label(
 
 /// Preserve other JSON keys and the old choice-options representation. A declared
 /// option is only touched when we append a new label or rename its bound edge.
-fn revise_declared_answer(values: &mut serde_json::Map<String, Value>, old: Option<&str>, new: &str) -> bool {
+pub(super) fn revise_declared_answer(values: &mut serde_json::Map<String, Value>, old: Option<&str>, new: &str) -> bool {
+    if let Some(old)=old {
+        if let Some(tail)=values.get_mut(writer_world_core::story_graph::ANSWER_TAIL_KEY).and_then(Value::as_array_mut) {
+            for label in tail {
+                if label.as_str().is_some_and(|s|same_answer(s,old)){*label=json!(new);}
+            }
+        }
+    }
     match values.get_mut("choice_options") {
         Some(Value::Array(options)) => {
             if let Some(old) = old {
@@ -159,9 +168,10 @@ fn revise_declared_answer(values: &mut serde_json::Map<String, Value>, old: Opti
 }
 
 impl App {
-    pub(super) fn quick_edit_open(&self) -> bool { self.board_author.quick.is_some() }
+    pub(super) fn quick_edit_open(&self) -> bool { self.board_author.quick.is_some() || self.board_author.option.is_some() }
 
     pub(super) fn cancel_board_quick(&mut self) {
+        self.board_author.option=None;
         self.board_author.quick = None;
         self.status = "Ввод отменён. Карточка и связи сохранены.".into();
     }
@@ -171,6 +181,7 @@ impl App {
     }
 
     pub(super) fn change_quick_answer(&mut self, value: String) {
+        if let Some(draft)=self.board_author.option.as_mut() { draft.value=value; return; }
         if let Some((_, answer)) = self.board_author.quick.as_mut().and_then(|q| q.answer.as_mut()) { *answer = value; }
     }
 
@@ -239,7 +250,7 @@ impl App {
                 self.cancel_board_link();
                 self.start_board_preview(card_id);
             }
-            BoardInlineAction::FollowChoice(label) if card.card_type == "choice" => {
+            BoardInlineAction::FollowChoice(label) if is_answer_card(card) => {
                 let mut routes = named_choice_routes(&self.graph_cards, &self.graph_edges, card, &label);
                 let first = routes.next();
                 let ambiguous = routes.next().is_some();
@@ -250,7 +261,7 @@ impl App {
                     _ => self.status = "У ответа пока нет продолжения".into(),
                 }
             }
-            BoardInlineAction::FollowChoiceEdge(edge_id) if card.card_type == "choice" => {
+            BoardInlineAction::FollowChoiceEdge(edge_id) if is_answer_card(card) => {
                 let target = self.story_outgoing(card_id).find(|e|e.id == edge_id && e.board_id == card.board_id).map(|e|e.target_card_id);
                 if let Some(target) = target { self.reveal_choice_destination(card_id,target); }
                 else { self.status = "Связь больше не существует".into(); }
@@ -260,7 +271,7 @@ impl App {
         Task::none()
     }
 
-    fn finish_board_inline_text_edit(&mut self) -> bool {
+    pub(super) fn finish_board_inline_text_edit(&mut self) -> bool {
         if self.card_edit.is_some() {
             if self.card_dirty_since.is_some() && !self.persist_card_edit(true) { return false; }
             self.card_edit = None;
@@ -384,6 +395,9 @@ impl App {
                 if let Some(option) = options.iter().find(|o| !answer_taken(o)) {
                     label = option.clone();
                 } else {
+                    if let Err(e)=board_options::can_grow(card,&self.graph_cards,&self.graph_edges) {
+                        self.status=e; return Task::none();
+                    }
                     label = (1..).map(|i| format!("Ответ {i}")).find(|name| {
                         !answer_taken(name) && !options.iter().any(|o| same_answer(o,name))
                     }).unwrap_or_else(|| "Ответ".into());
@@ -424,6 +438,16 @@ impl App {
             } else { None };
             if let Some((source, raw)) = source_patch {
                 project.db.update_board_card(source, &BoardCardPatch { extra_json: Some(raw), ..Default::default() }).map_err(|e| e.to_string())?;
+            }
+            if let Some((source,spec))=&transition {
+                if spec.connection_type=="choice" {
+                    let cards=project.db.list_board_cards(board.id).map_err(|e|e.to_string())?;
+                    let edges=project.db.list_board_connections(board.id).map_err(|e|e.to_string())?;
+                    if let Some(src)=cards.iter().find(|c|c.id==*source) {
+                        let needed=board_cards::answer_panel_height(board_cards::answer_entries(src,&cards,&edges).len());
+                        if needed>src.height {project.db.update_board_card(*source,&BoardCardPatch{height:Some(needed),..Default::default()}).map_err(|e|e.to_string())?;}
+                    }
+                }
             }
             tx.commit().map_err(|e| e.to_string())?;
             Ok((id, edge))
@@ -501,11 +525,12 @@ impl App {
     }
 
     fn is_choice_edge(&self, edge: &BoardConnection) -> bool {
-        self.graph_cards.iter().any(|c| c.id == edge.source_card_id && c.card_type == "choice") &&
+        self.graph_cards.iter().any(|c| c.id == edge.source_card_id && is_answer_card(c)) &&
             self.story_outgoing(edge.source_card_id).any(|e| e.id == edge.id)
     }
 
     pub(super) fn persist_board_quick(&mut self) -> bool {
+        if self.board_author.option.is_some() && !self.save_board_option() {return false;}
         let Some(draft) = self.board_author.quick.as_ref() else { return true; };
         let Some(project) = &self.project else { return false; };
         if draft.title.as_ref().is_some_and(|(_,s)|s.trim().is_empty()) {
@@ -563,7 +588,13 @@ impl App {
 
     pub(super) fn board_context_actions(&self) -> Element<'_, Message> {
         let mut content = Column::new().spacing(5).width(Length::Fill);
-        if let Some(draft) = &self.board_author.quick {
+        if let Some(draft)=&self.board_author.option {
+            content=content.push(row![story_hint("Текст варианта"),
+                text_input("Введите ответ", &draft.value).id(ANSWER_INPUT).on_input(Message::BoardQuickAnswer)
+                    .on_submit(Message::BoardQuickSave).style(input_style).padding([5,8]).width(Length::Fill),
+                story_btn("Готово",Message::BoardQuickSave,true),story_btn("Отмена",Message::BoardQuickCancel,false)
+            ].spacing(6).align_y(iced::alignment::Vertical::Center));
+        } else if let Some(draft) = &self.board_author.quick {
             let mut inputs = Row::new().spacing(6);
             if let Some((_, value)) = &draft.title {
                 inputs = inputs.push(column![story_hint("Название карточки"),
@@ -599,7 +630,7 @@ impl App {
             }
             content = content.push(heading.wrap());
             let next = |kind| Message::BoardQuickAdd { from: Some(card.id), kind };
-            if card.card_type == "choice" {
+            if is_answer_card(card) {
                 if !outgoing.is_empty() {
                     let mut answers = Row::new().spacing(5).push(story_hint("Ответы:").width(Length::Shrink));
                     for e in outgoing.iter().take(6) {
@@ -611,10 +642,19 @@ impl App {
                     if outgoing.len() > 6 { answers = answers.push(story_hint("Остальные подписи можно открыть на стрелках")); }
                     content = content.push(answers.align_y(iced::alignment::Vertical::Center).wrap());
                 }
-                content = content.push(row![
+                let mut actions = row![
+                    story_btn("+ Вариант",Message::BoardAddOption(card.id),false),
                     story_btn("+ Ответ со сценой", next("scene"), true),
                     story_btn("+ Ответ с финалом", next("ending"), false),
-                ].spacing(6).wrap());
+                ].spacing(6);
+                // Starting a cable selects its source. Keep selection-specific
+                // tools here, below the canvas, so the top bar cannot move its
+                // origin (and every socket) halfway through a drag.
+                if self.board_author.more {
+                    actions = actions.push(story_btn("Создать сцены для указанных ответов",
+                        Message::Tool(Tool::ChoiceBranches), false));
+                }
+                content = content.push(actions.wrap());
             } else if can_append(card, outgoing.len()) {
                 content = content.push(row![
                     story_btn("Следующая сцена", next("scene"), true),
@@ -655,6 +695,7 @@ impl App {
 }
 
 fn can_append(card: &BoardCard, outgoing: usize) -> bool {
+    if is_answer_card(card) {return true;}
     story_node_type(&card.card_type).is_some() && match card.card_type.as_str() {
         "ending" => false, "choice" => true, "condition" => outgoing < 2, _ => outgoing == 0,
     }
@@ -859,4 +900,91 @@ mod tests {
         assert_eq!(session.frame().body,"Конец");
         assert_eq!(count(&app),before);
     }
+    #[test]
+    fn jump_context_ten_named_paths_reopen_and_rehearse_all_ten() {
+        let (dir,mut a,b)=fixture();
+        let db=&a.project.as_ref().unwrap().db;
+        let src=db.create_board_card(b,"Куда ведёт след?","jump",0.,0.).unwrap();
+        db.update_board_card(src,&BoardCardPatch{extra_json:Some(r#"{"jump_note":"Источник","own":{"v":3}}"#.into()),..Default::default()}).unwrap();
+        let ends:Vec<_>=(1..=10).map(|i|db.create_board_card(b,&format!("Финал {i}"),"ending",650.,i as f64*270.).unwrap()).collect();
+        a.load_graph(); a.board_zoom=1.;a.graph_offset=(0.,0.);
+        let mut h=0.;
+        let mut ids=Vec::new();
+        for (i,dst) in ends.iter().enumerate() {
+            send(&mut a,Message::CtxOpen(CtxMenu::BoardCard(src)));
+            let action=a.context_entries().unwrap().into_iter().find(|(t,_)|t=="Добавить выбор").unwrap().1;
+            send(&mut a,action);
+            let name=format!("Путь {}",i+1);
+            send(&mut a,Message::BoardQuickAnswer(name.clone())); send(&mut a,Message::BoardQuickSave);
+            assert!(!a.quick_edit_open(),"{}",a.status);
+            assert!(a.graph_cards[0].height>h);h=a.graph_cards[0].height;
+            send(&mut a,Message::BoardChoicePortPress{id:src,label:name.clone()});
+            let c=a.graph_cards.iter().find(|c|c.id==*dst).unwrap();
+            let at=graph_model_to_screen(Point::new(c.x as f32+40.,c.y as f32+45.),a.board_zoom,a.graph_offset);
+            send(&mut a,Message::GraphDrop{x:at.x,y:at.y});
+            let e=a.graph_edges.iter().find(|e|e.label==name).unwrap();
+            assert_eq!(e.source_anchor,board_cards::CHOICE_ROW_ANCHOR);
+            assert_eq!(e.target_card_id,*dst);ids.push(e.id);
+        }
+        let old=a.graph_cards[0].clone();
+        send(&mut a,Message::BoardAddOption(src));
+        assert!(a.status.contains("десять"));assert_eq!(a.graph_cards[0],old);
+        let reopened=ProjectDatabase::open(dir.path().join("История.nw")).unwrap();
+        let cards=reopened.list_board_cards(b).unwrap();let edges=reopened.list_board_connections(b).unwrap();
+        assert_eq!(cards[0].card_type,"jump");assert_eq!(card_field_values(&cards[0].extra_json)["own"],json!({"v":3}));
+        let by_id=cards.iter().map(|c|(c.id,c)).collect::<HashMap<_,_>>();
+        let outs=edges.iter().filter(|e|e.source_card_id==src).collect::<Vec<_>>();
+        assert!(board_cards::choice_wire_origin(&cards[0],&outs,&by_id,None,Some(ids[9])).is_some());
+        a.project.as_mut().unwrap().db=reopened;a.load_graph();a.selected=Some(src);
+        send(&mut a,Message::BoardPlayOpen);send(&mut a,Message::BoardPlayStart(src));
+        for (i,id) in ids.into_iter().enumerate() {
+            let frame=|a:&App| match a.board_preview.as_ref().unwrap(){BoardPreview::Reading{session,..}=>session.frame(),_=>panic!()};
+            assert_eq!(frame(&a).choices.len(),10);assert_eq!(frame(&a).choices[i].label,format!("Путь {}",i+1));
+            send(&mut a,Message::BoardPlayChoice(id));assert_eq!(frame(&a).card_id,ends[i]);assert_eq!(frame(&a).status,PlayStatus::Ending);
+            send(&mut a,Message::BoardPlayBack);
+        }
+    }
+
+    #[test]
+    fn old_jump_without_opt_in_is_unchanged_and_old_route_survives_first_option() {
+        let (_d,mut a,b)=fixture();let db=&a.project.as_ref().unwrap().db;
+        let s=db.create_board_card(b,"Шлюз","jump",10.,30.).unwrap();
+        let y=db.create_board_card(b,"Дом","ending",600.,100.).unwrap();
+        let n=db.create_board_card(b,"Склад","ending",600.,350.).unwrap();
+        let legacy=db.create_board_connection(b,s,y,&ConnectionSpec{connection_type:"jump".into(),..Default::default()}).unwrap();
+        db.create_board_connection(b,s,n,&ConnectionSpec{connection_type:"arrow".into(),..Default::default()}).unwrap();
+        a.load_graph();let old_edges=a.graph_edges.clone();
+        let frame=|a:&App|PlaySession::new(&a.graph_cards,&a.graph_edges,&[],s).unwrap().frame();
+        assert_eq!(frame(&a).choices.len(),1);assert_eq!(frame(&a).choices[0].edge_id,legacy);
+        send(&mut a,Message::BoardAddOption(s));send(&mut a,Message::BoardQuickAnswer("Дом".into()));send(&mut a,Message::BoardQuickSave);
+        assert!(a.quick_edit_open());assert!(a.status.contains("существует"));
+        send(&mut a,Message::BoardQuickAnswer("К соседу".into()));send(&mut a,Message::BoardQuickSave);
+        assert!(!a.quick_edit_open());assert_eq!(a.graph_edges,old_edges);
+        a.drop_named_choice(s,"К соседу",n,None,None);
+        let f=frame(&a);assert_eq!(f.choices.len(),2);assert!(f.choices.iter().any(|e|e.edge_id==legacy));
+        assert!(f.choices.iter().any(|c|c.target_id==n && c.label=="К соседу"));
+        assert!(!f.choices.iter().any(|c|c.label=="Склад"));
+    }
+
+    #[test]
+    fn old_edge_only_routes_stay_before_appended_answers_in_canvas_and_player() {
+        let (_d,mut a,b)=fixture();let db=&a.project.as_ref().unwrap().db;
+        let s=db.create_board_card(b,"Маршруты","jump",0.,0.).unwrap();
+        let ends=(1..=10).map(|i|db.create_board_card(b,&format!("Финал {i}"),"ending",650.,i as f64*270.).unwrap()).collect::<Vec<_>>();
+        let names=(1..=10).map(|i|format!("Дорога {i}")).collect::<Vec<_>>();
+        for i in 0..8 {
+            db.create_board_connection(b,s,ends[i],&ConnectionSpec{connection_type:"jump".into(),label:names[i].clone(),..Default::default()}).unwrap();
+        }
+        let old=db.list_board_connections(b).unwrap();a.load_graph();
+        for i in 8..10 {
+            send(&mut a,Message::BoardAddOption(s));send(&mut a,Message::BoardQuickAnswer(names[i].clone()));send(&mut a,Message::BoardQuickSave);
+            a.drop_named_choice(s,&names[i],ends[i],Some(board_cards::CHOICE_ROW_ANCHOR),Some("left"));
+        }
+        assert_eq!(&a.graph_edges[..8],old.as_slice());
+        let shown=board_cards::answer_entries(&a.graph_cards[0],&a.graph_cards,&a.graph_edges);
+        assert_eq!(shown.into_iter().map(|(s,_)|s).collect::<Vec<_>>(),names);
+        let frame=PlaySession::new(&a.graph_cards,&a.graph_edges,&[],s).unwrap().frame();
+        assert_eq!(frame.choices.into_iter().map(|c|c.label).collect::<Vec<_>>(),names);
+    }
+
 }

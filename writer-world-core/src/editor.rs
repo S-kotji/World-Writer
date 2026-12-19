@@ -1,8 +1,7 @@
 //! Логика редактора без интерфейса: курсор, выделение, ввод, форматирование и отмена.
 //!
-//! Курсор стоит только в абзацах верхнего уровня. Позиция — номер блока и смещение в «атомах»:
-//! каждый символ текста, картинка и перенос строки занимают по одному.
-//! Таблицы пока вставляются и сохраняются целиком, но редактировать текст внутри ячеек нельзя.
+//! Позиция курсора в абзаце или ячейке — смещение в «атомах»:
+//! каждый символ Unicode, картинка и перенос строки занимают по одному.
 
 use crate::document::*;
 
@@ -13,6 +12,26 @@ const LINK_COLOR: &str = "#3975b7";
 pub struct Position {
     pub block: usize,
     pub offset: usize,
+}
+
+/// У одной границы мягкого переноса две экранные стороны, но один индекс в тексте.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaretAffinity {
+    #[default]
+    Downstream,
+    Upstream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualCaret<P> {
+    pub position: P,
+    pub affinity: CaretAffinity,
+}
+
+impl<P> VisualCaret<P> {
+    pub fn downstream(position: P) -> Self {
+        Self { position, affinity: CaretAffinity::Downstream }
+    }
 }
 
 // ---- Операции над абзацем ---------------------------------------------------------------
@@ -152,6 +171,8 @@ struct Snapshot {
     doc: Document,
     cursor: Position,
     anchor: Option<Position>,
+    cell: Option<CellPos>,
+    affinity: CaretAffinity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +197,7 @@ pub struct Editor {
     doc: Document,
     cursor: Position,
     anchor: Option<Position>,
+    affinity: CaretAffinity,
     typing_style: Option<CharStyle>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -192,6 +214,7 @@ impl Editor {
             doc,
             cursor: Position { block: first, offset: 0 },
             anchor: None,
+            affinity: CaretAffinity::default(),
             typing_style: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -210,6 +233,10 @@ impl Editor {
 
     pub fn cursor(&self) -> Position {
         self.cursor
+    }
+
+    pub fn visual_cursor(&self) -> VisualCaret<Position> {
+        VisualCaret { position: self.cursor, affinity: self.affinity }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -303,22 +330,35 @@ impl Editor {
         style
     }
 
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            doc: self.doc.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            cell: self.cell,
+            affinity: self.affinity,
+        }
+    }
+
     fn begin_edit(&mut self, kind: EditKind) {
         let coalesce = kind != EditKind::Other && self.last_kind == Some(kind);
         if !coalesce {
-            self.undo.push(Snapshot { doc: self.doc.clone(), cursor: self.cursor, anchor: self.anchor });
+            self.undo.push(self.snapshot());
             if self.undo.len() > MAX_HISTORY {
                 self.undo.remove(0);
             }
         }
         self.redo.clear();
         self.last_kind = Some(kind);
+        self.affinity = CaretAffinity::default();
     }
 
     fn restore(&mut self, snapshot: Snapshot) {
         self.doc = snapshot.doc;
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
+        self.cell = snapshot.cell;
+        self.affinity = snapshot.affinity;
         self.typing_style = None;
         self.last_kind = None;
     }
@@ -327,7 +367,7 @@ impl Editor {
         let Some(snapshot) = self.undo.pop() else {
             return false;
         };
-        let current = Snapshot { doc: self.doc.clone(), cursor: self.cursor, anchor: self.anchor };
+        let current = self.snapshot();
         self.redo.push(current);
         self.restore(snapshot);
         true
@@ -337,7 +377,7 @@ impl Editor {
         let Some(snapshot) = self.redo.pop() else {
             return false;
         };
-        let current = Snapshot { doc: self.doc.clone(), cursor: self.cursor, anchor: self.anchor };
+        let current = self.snapshot();
         self.undo.push(current);
         self.restore(snapshot);
         true
@@ -357,6 +397,7 @@ impl Editor {
             self.anchor = None;
         }
         self.cursor = pos;
+        self.affinity = CaretAffinity::default();
         self.typing_style = None;
         self.last_kind = None;
     }
@@ -364,6 +405,11 @@ impl Editor {
     /// Ставит курсор (например, по щелчку мыши); `extend` расширяет выделение.
     pub fn set_cursor(&mut self, pos: Position, extend: bool) {
         self.move_to(pos, extend);
+    }
+
+    pub fn set_visual_cursor(&mut self, caret: VisualCaret<Position>, extend: bool) {
+        self.move_to(caret.position, extend);
+        self.affinity = caret.affinity;
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -408,7 +454,9 @@ impl Editor {
         } else {
             c
         };
-        self.move_to(target, extend);
+        if target != c {
+            self.set_visual_cursor(VisualCaret { position: target, affinity: CaretAffinity::Upstream }, extend);
+        }
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -478,6 +526,7 @@ impl Editor {
         let end = self.clamp(Position { block: self.doc.blocks.len().saturating_sub(1), offset: usize::MAX });
         self.anchor = Some(start);
         self.cursor = end;
+        self.affinity = CaretAffinity::default();
         self.typing_style = None;
         self.last_kind = None;
     }
@@ -528,6 +577,7 @@ impl Editor {
             insert_inline_at(p, c.offset, Inline::Text { text: text.to_string(), style });
         }
         self.cursor.offset += count;
+        self.affinity = CaretAffinity::Upstream;
     }
 
     fn split_inner(&mut self) {
@@ -540,6 +590,7 @@ impl Editor {
         new_paragraph.style.page_break_before = false;
         self.doc.blocks.insert(c.block + 1, Block::Paragraph(new_paragraph));
         self.cursor = Position { block: c.block + 1, offset: 0 };
+        self.affinity = CaretAffinity::default();
     }
 
     /// Вставляет текст на место курсора (или выделения). `\n` создаёт новый абзац.
@@ -1082,6 +1133,10 @@ impl Editor {
         self.cell
     }
 
+    pub fn visual_cell(&self) -> Option<VisualCaret<CellPos>> {
+        self.cell.map(|position| VisualCaret { position, affinity: self.affinity })
+    }
+
     /// Абзац внутри ячейки, где стоит курсор.
     fn cell_paragraph(&self) -> Option<&Paragraph> {
         let c = self.cell?;
@@ -1107,7 +1162,12 @@ impl Editor {
 
     /// Ставит курсор в ячейку (позиция в тексте ячейки уже известна).
     pub fn enter_cell(&mut self, cell: CellPos) {
-        self.cell = Some(cell);
+        self.enter_visual_cell(VisualCaret::downstream(cell));
+    }
+
+    pub fn enter_visual_cell(&mut self, caret: VisualCaret<CellPos>) {
+        self.cell = Some(caret.position);
+        self.affinity = caret.affinity;
         let len = self.cell_paragraph().map_or(0, paragraph_len);
         if let Some(c) = self.cell.as_mut() {
             c.offset = c.offset.min(len);
@@ -1122,6 +1182,7 @@ impl Editor {
 
     pub fn exit_cell(&mut self) {
         self.cell = None;
+        self.affinity = CaretAffinity::default();
         self.typing_style = None;
     }
 
@@ -1150,6 +1211,7 @@ impl Editor {
         }
         if let Some(cell) = self.cell.as_mut() {
             cell.offset += count;
+            self.affinity = CaretAffinity::Upstream;
         }
     }
 
@@ -1164,6 +1226,7 @@ impl Editor {
         if let Some(cell) = self.cell.as_mut() {
             cell.offset += 1;
         }
+        self.affinity = CaretAffinity::default();
     }
 
     fn cell_delete(&mut self, backward: bool) {
@@ -1200,6 +1263,9 @@ impl Editor {
         };
         let target = (c.offset as i64 + delta as i64).max(0) as usize;
         self.cell_move_to(target);
+        if delta > 0 && self.cell.is_some_and(|next| next.offset != c.offset) {
+            self.affinity = CaretAffinity::Upstream;
+        }
     }
 
     fn cell_move_to(&mut self, target: usize) {
@@ -1207,7 +1273,9 @@ impl Editor {
         if let Some(c) = self.cell.as_mut() {
             c.offset = target.min(len);
         }
+        self.affinity = CaretAffinity::default();
         self.typing_style = None;
+        self.last_kind = None;
     }
 
     /// Tab и Shift+Tab: переход к следующей или предыдущей ячейке (по строкам).
@@ -1368,8 +1436,11 @@ impl Editor {
         self.paragraph(self.cursor.block).and_then(|p| p.list).map(|l| l.kind)
     }
 
-    /// Цвет текста у курсора в виде `#rrggbb`; `None` — цвет по умолчанию.
+    /// Текущий цвет выделенного текста или следующего символа при вводе.
     pub fn cursor_color(&self) -> Option<String> {
+        if let Some(typing) = self.typing_style.as_ref().filter(|_| self.selection_range().is_none()) {
+            return typing.color.clone();
+        }
         self.style_at_cursor().color
     }
 

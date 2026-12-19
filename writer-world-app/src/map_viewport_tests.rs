@@ -1,6 +1,6 @@
 use super::*;
 
-fn place_at(app: &App, bounds: Rectangle, screen: Point) -> (f64, f64) {
+fn canvas_click(app: &App, bounds: Rectangle, screen: Point, key: mouse::Button) -> Message {
     let board = MapCanvas {
         map: &app.map,
         selected: None,
@@ -8,6 +8,7 @@ fn place_at(app: &App, bounds: Rectangle, screen: Point) -> (f64, f64) {
         zoom: app.map_zoom,
         offset: app.map_offset,
         show_labels: false,
+        name_preview: None,
         placing: true,
         linking: false,
         link_from: None,
@@ -16,19 +17,22 @@ fn place_at(app: &App, bounds: Rectangle, screen: Point) -> (f64, f64) {
         drawing_mode: false,
         drawing_preview: &[],
         image_handles: &app.map_image_handles,
-        image_sizes: &app.map_image_sizes,
         world_object_names: &app.map_world_object_names,
     };
     let (status, msg) = canvas::Program::update(
         &board,
         &mut MapCanvasState::default(),
-        canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        canvas::Event::Mouse(mouse::Event::ButtonPressed(key)),
         bounds,
         mouse::Cursor::Available(screen),
     );
     assert_eq!(status, event::Status::Captured);
-    match msg {
-        Some(Message::MapAddMarkerAt { x, y }) => (x, y),
+    msg.expect("a canvas click should publish an action")
+}
+
+fn place_at(app: &App, bounds: Rectangle, screen: Point) -> (f64, f64) {
+    match canvas_click(app, bounds, screen, mouse::Button::Left) {
+        Message::MapAddMarkerAt { x, y } => (x, y),
         _ => panic!("a click in the map canvas should produce a map-coordinate placement"),
     }
 }
@@ -71,4 +75,34 @@ fn fitting_an_empty_map_restores_a_safe_default_camera() {
     app.fit_map_content();
     assert_eq!(app.map_zoom, 1.0);
     assert_eq!(app.map_offset, (0.0, 0.0));
+}
+
+#[test]
+fn label_near_map_edges_flips_but_offscreen_labels_do_not_stick() {
+    let offset = (-32., 20.);
+    let viewport = Size::new(700., 540.);
+    let right = marker_label_origin(Point::new(729., 280.), 106., 1., offset, viewport);
+    assert!(right.x + offset.0 + 106. < 697.);
+    let top = marker_label_origin(Point::new(80., -18.), 106., 1., offset, viewport);
+    assert_eq!(top.y + offset.1, 4.);
+    let bottom = marker_label_origin(Point::new(90., 517.), 106., 1., offset, viewport);
+    assert_eq!(bottom.y + offset.1 + 20., 536.);
+    let offscreen = marker_label_origin(Point::new(900., 270.), 106., 1., offset, viewport);
+    assert!(offscreen.x + offset.0 > viewport.width);
+}
+
+#[test]
+fn right_click_maps_both_popup_and_world_position_without_stale_global_cursor() {
+    let (mut app, _) = App::new();
+    app.cursor_pos = (630., 650.);
+    app.map_zoom = 2.0;
+    app.map_offset = (12., -8.);
+    let bounds = Rectangle { x: 240., y: 120., width: 900., height: 740. };
+    let screen = Point::new(840., 430.);
+    let action = canvas_click(&app, bounds, screen, mouse::Button::Right);
+    assert!(matches!(&action, Message::MapContextAt {
+        menu: CtxMenu::MapEmpty { x, y }, screen: at,
+    } if *x == 294. && *y == 159. && *at == screen));
+    let _ = app.update(action);
+    assert_eq!(app.ctx_pos, (840., 430.));
 }

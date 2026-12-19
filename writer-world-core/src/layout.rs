@@ -5,7 +5,8 @@
 
 use crate::a4_layout::{A4_HEIGHT_PX, A4_PAGE_MARGIN_PX, A4_WIDTH_PX};
 use crate::document::*;
-use crate::editor::{paragraph_len, CellPos, Position};
+use crate::editor::{paragraph_len, CaretAffinity, CellPos, Position, VisualCaret};
+use unicode_segmentation::UnicodeSegmentation;
 use crate::html::attr;
 
 pub trait TextMeasurer {
@@ -78,6 +79,8 @@ pub struct LineLayout {
     /// Диапазон атомов абзаца `[start, end)`.
     pub start: usize,
     pub end: usize,
+    /// Конец видимого текста, не включая невидимый перенос и хвостовые пробелы.
+    visible_end: usize,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -219,6 +222,7 @@ enum ItemKind {
 struct Item {
     kind: ItemKind,
     len: usize,
+    visible_len: usize,
     full: f32,
     fit: f32,
     height: f32,
@@ -227,6 +231,7 @@ struct Item {
 struct RawLine {
     start: usize,
     end: usize,
+    visible_end: usize,
     text_width: f32,
     height: f32,
 }
@@ -247,16 +252,16 @@ fn split_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_spaces = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            current.push(c);
+    for cluster in text.graphemes(true) {
+        if cluster.chars().all(char::is_whitespace) {
+            current.push_str(cluster);
             in_spaces = true;
         } else {
             if in_spaces {
                 tokens.push(std::mem::take(&mut current));
                 in_spaces = false;
             }
-            current.push(c);
+            current.push_str(cluster);
         }
     }
     if !current.is_empty() {
@@ -268,13 +273,13 @@ fn split_tokens(text: &str) -> Vec<String> {
 fn split_long_word(word: &str, style: &CharStyle, avail: f32, m: &dyn TextMeasurer) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
-    for c in word.chars() {
+    for cluster in word.graphemes(true) {
         let mut probe = current.clone();
-        probe.push(c);
+        probe.push_str(cluster);
         if !current.is_empty() && m.text_width(&probe, style) > avail {
             chunks.push(std::mem::take(&mut current));
         }
-        current.push(c);
+        current.push_str(cluster);
     }
     if !current.is_empty() {
         chunks.push(current);
@@ -302,6 +307,7 @@ fn build_items(paragraph: &Paragraph, avail: f32, m: &dyn TextMeasurer) -> Vec<I
                             items.push(Item {
                                 kind: ItemKind::Word,
                                 len: piece.chars().count(),
+                                visible_len: piece.trim_end().chars().count(),
                                 full: m.text_width(&piece, style),
                                 fit: m.text_width(piece.trim_end(), style),
                                 height,
@@ -311,6 +317,7 @@ fn build_items(paragraph: &Paragraph, avail: f32, m: &dyn TextMeasurer) -> Vec<I
                         items.push(Item {
                             kind: ItemKind::Word,
                             len: token.chars().count(),
+                            visible_len: trimmed.chars().count(),
                             full: m.text_width(&token, style),
                             fit,
                             height,
@@ -320,12 +327,13 @@ fn build_items(paragraph: &Paragraph, avail: f32, m: &dyn TextMeasurer) -> Vec<I
             }
             Inline::Image { width, height, .. } => {
                 let (w, h) = image_dims(*width, *height, avail);
-                items.push(Item { kind: ItemKind::Image, len: 1, full: w, fit: w, height: h });
+                items.push(Item { kind: ItemKind::Image, len: 1, visible_len: 1, full: w, fit: w, height: h });
             }
             Inline::LineBreak => {
                 items.push(Item {
                     kind: ItemKind::Break,
                     len: 1,
+                    visible_len: 0,
                     full: 0.0,
                     fit: 0.0,
                     height: m.line_height(&CharStyle::default()),
@@ -340,6 +348,7 @@ fn break_lines(items: &[Item], avail: f32, first_indent: f32, default_height: f3
     let mut lines: Vec<RawLine> = Vec::new();
     let mut offset = 0usize;
     let mut line_start = 0usize;
+    let mut visible_end = 0usize;
     let mut full = 0.0f32;
     let mut trailing = 0.0f32;
     let mut height = 0.0f32;
@@ -352,10 +361,13 @@ fn break_lines(items: &[Item], avail: f32, first_indent: f32, default_height: f3
             lines.push(RawLine {
                 start: line_start,
                 end: offset,
+                visible_end,
                 text_width: (full - trailing).max(0.0),
                 height: if height > 0.0 { height } else { default_height },
             });
             line_start = offset;
+            visible_end = offset;
+            trailing = 0.0;
             full = 0.0;
             height = 0.0;
             count = 0;
@@ -365,16 +377,24 @@ fn break_lines(items: &[Item], avail: f32, first_indent: f32, default_height: f3
             lines.push(RawLine {
                 start: line_start,
                 end: offset,
+                visible_end,
                 text_width: (full - trailing).max(0.0),
                 height: if height > 0.0 { height } else { default_height },
             });
             line_start = offset;
+            visible_end = offset;
+            trailing = 0.0;
             full = 0.0;
             height = 0.0;
             count = 0;
         }
         full += item.full;
-        trailing = item.full - item.fit;
+        if item.visible_len > 0 {
+            visible_end = offset + item.visible_len;
+            trailing = item.full - item.fit;
+        } else {
+            trailing += item.full;
+        }
         height = height.max(item.height);
         count += 1;
         offset += item.len;
@@ -382,6 +402,7 @@ fn break_lines(items: &[Item], avail: f32, first_indent: f32, default_height: f3
     lines.push(RawLine {
         start: line_start,
         end: offset,
+        visible_end,
         text_width: (full - trailing).max(0.0),
         height: if height > 0.0 { height } else { default_height },
     });
@@ -499,6 +520,7 @@ fn table_row_templates(
                     lines.push(LineLayout {
                         start: raw.start,
                         end: raw.end,
+                        visible_end: raw.visible_end,
                         x: line_x,
                         y: y + gap,
                         width: raw.text_width,
@@ -618,6 +640,7 @@ impl DocumentLayout {
                         placed.push(LineLayout {
                             start: raw.start,
                             end: raw.end,
+                            visible_end: raw.visible_end,
                             x: line_x,
                             y: config.margin + y + gap,
                             width: raw.text_width,
@@ -674,97 +697,139 @@ impl DocumentLayout {
 
     fn line_for_position<'a>(
         lines: &[(usize, usize, &'a LineLayout)],
-        position: Position,
+        caret: VisualCaret<Position>,
     ) -> Option<(usize, &'a LineLayout)> {
-        let mine: Vec<&(usize, usize, &'a LineLayout)> =
-            lines.iter().filter(|(_, block, _)| *block == position.block).collect();
-        for (i, entry) in mine.iter().enumerate() {
-            let line = entry.2;
-            let last = i + 1 == mine.len();
-            if position.offset >= line.start && (position.offset < line.end || (last && position.offset <= line.end)) {
-                return Some((entry.0, line));
-            }
-        }
-        mine.last().map(|entry| (entry.0, entry.2))
+        let lines = lines.iter().filter(|(_, block, _)| *block == caret.position.block)
+            .map(|(page, _, line)| (*page, *line));
+        find_caret_line(lines, caret.position.offset, caret.affinity)
     }
 
-    /// Прямоугольник курсора для позиции.
+    /// Прямоугольник курсора без привязки к предыдущей строке на мягком переносе.
     pub fn caret(&self, doc: &Document, m: &dyn TextMeasurer, position: Position) -> Option<CaretRect> {
-        let Some(Block::Paragraph(paragraph)) = doc.blocks.get(position.block) else {
-            return None;
-        };
-        let lines = self.paragraph_lines();
-        let (page, line) = Self::line_for_position(&lines, position)?;
-        let offset = position.offset.clamp(line.start, line.end);
-        let x = line.x + line_atom_offsets(paragraph, line, m)[offset - line.start];
-        Some(CaretRect { page, x, y: line.y, height: line.height })
+        self.visual_caret(doc, m, VisualCaret::downstream(position))
     }
 
-    /// Позиция под точкой (x, y) на листе `page`; точка вне текста даёт ближайшую строку.
+    pub fn visual_caret(&self, doc: &Document, m: &dyn TextMeasurer, caret: VisualCaret<Position>) -> Option<CaretRect> {
+        let Block::Paragraph(paragraph) = doc.blocks.get(caret.position.block)? else { return None };
+        let (page, line) = Self::line_for_position(&self.paragraph_lines(), caret)?;
+        Some(caret_rect(paragraph, line, m, page, caret.position.offset))
+    }
+
+    /// Логическая позиция под точкой (x, y). Для отрисовки нужно также учитывать привязку строки.
     pub fn position_at(&self, doc: &Document, m: &dyn TextMeasurer, page: usize, x: f32, y: f32) -> Option<Position> {
-        let lines: Vec<(usize, usize, &LineLayout)> =
-            self.paragraph_lines().into_iter().filter(|(p, _, _)| *p == page).collect();
-        let (_, block, line) = lines
-            .iter()
-            .find(|(_, _, l)| y >= l.y && y < l.y + l.height)
-            .or_else(|| {
-                lines.iter().min_by(|a, b| {
-                    let da = (y - (a.2.y + a.2.height / 2.0)).abs();
-                    let db = (y - (b.2.y + b.2.height / 2.0)).abs();
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-            })?;
-        let Some(Block::Paragraph(paragraph)) = doc.blocks.get(*block) else {
-            return None;
-        };
-        let mut offset = line_offset_at(paragraph, line, m, x);
-        // На мягком переносе курсор остаётся в конце своей строки, а не в начале следующей.
-        if !line.last_in_paragraph && offset >= line.end {
-            offset = line.end.saturating_sub(1).max(line.start);
-        }
-        Some(Position { block: *block, offset })
+        self.visual_position_at(doc, m, page, x, y).map(|caret| caret.position)
     }
 
-    /// Начало и конец визуальной строки, на которой стоит курсор (для Home/End).
+    pub fn visual_position_at(&self, doc: &Document, m: &dyn TextMeasurer, page: usize, x: f32, y: f32) -> Option<VisualCaret<Position>> {
+        let (_, block, line) = self.paragraph_lines().into_iter()
+            .filter(|(p, _, _)| *p == page)
+            .min_by(|a, b| distance_to_line(a.2, y).total_cmp(&distance_to_line(b.2, y)))?;
+        let Block::Paragraph(paragraph) = doc.blocks.get(block)? else { return None };
+        let offset = line_offset_at(paragraph, line, m, x);
+        Some(caret_on_line(Position { block, offset }, line, offset))
+    }
+
+    /// Начало и конец визуальной строки без привязки к предыдущей строке на мягком переносе.
     pub fn line_bounds(&self, position: Position) -> Option<(Position, Position)> {
-        let lines = self.paragraph_lines();
-        let (_, line) = Self::line_for_position(&lines, position)?;
-        let end = if line.last_in_paragraph { line.end } else { line.end.saturating_sub(1).max(line.start) };
+        self.visual_line_bounds(VisualCaret::downstream(position)).map(|(start, end)| (start.position, end.position))
+    }
+
+    pub fn visual_line_bounds(&self, caret: VisualCaret<Position>) -> Option<(VisualCaret<Position>, VisualCaret<Position>)> {
+        let (_, line) = Self::line_for_position(&self.paragraph_lines(), caret)?;
+        let block = caret.position.block;
+        let end = line_caret_end(line);
         Some((
-            Position { block: position.block, offset: line.start },
-            Position { block: position.block, offset: end },
+            VisualCaret::downstream(Position { block, offset: line.start }),
+            caret_on_line(Position { block, offset: end }, line, end),
         ))
     }
 
-    /// Курсор на строку выше (`direction` = -1) или ниже (1) с сохранением горизонтали `goal_x`.
+    pub fn has_soft_wrap_at(&self, position: Position) -> bool {
+        self.paragraph_lines().into_iter().any(|(_, block, line)| {
+            block == position.block && is_shared_wrap(line, position.offset)
+        })
+    }
+
+    /// Курсор на строку выше (-1) или ниже (1) с сохранением горизонтали.
     pub fn vertical_move(
-        &self,
-        doc: &Document,
-        m: &dyn TextMeasurer,
-        position: Position,
-        direction: i32,
-        goal_x: Option<f32>,
+        &self, doc: &Document, m: &dyn TextMeasurer, position: Position, direction: i32, goal_x: Option<f32>,
     ) -> Option<(Position, f32)> {
-        let caret = self.caret(doc, m, position)?;
-        let goal = goal_x.unwrap_or(caret.x);
+        self.visual_vertical_move(doc, m, VisualCaret::downstream(position), direction, goal_x)
+            .map(|(caret, goal)| (caret.position, goal))
+    }
+
+    pub fn visual_vertical_move(
+        &self, doc: &Document, m: &dyn TextMeasurer, caret: VisualCaret<Position>, direction: i32, goal_x: Option<f32>,
+    ) -> Option<(VisualCaret<Position>, f32)> {
         let lines = self.paragraph_lines();
-        let (page, line) = Self::line_for_position(&lines, position)?;
+        let (page, line) = Self::line_for_position(&lines, caret)?;
         let current = lines.iter().position(|(p, _, l)| *p == page && std::ptr::eq(*l, line))?;
         let target = if direction < 0 { current.checked_sub(1)? } else { current + 1 };
-        let (target_page, _, target_line) = lines.get(target)?;
-        let probe_y = target_line.y + target_line.height / 2.0;
-        let found = self.position_at(doc, m, *target_page, goal, probe_y)?;
-        Some((found, goal))
+        let (_, block, target_line) = *lines.get(target)?;
+        let Block::Paragraph(paragraph) = doc.blocks.get(caret.position.block)? else { return None };
+        let Block::Paragraph(target_paragraph) = doc.blocks.get(block)? else { return None };
+        let goal = goal_x.unwrap_or_else(|| caret_rect(paragraph, line, m, page, caret.position.offset).x);
+        let offset = line_offset_at(target_paragraph, target_line, m, goal);
+        Some((caret_on_line(Position { block, offset }, target_line, offset), goal))
     }
+}
+
+fn line_caret_end(line: &LineLayout) -> usize {
+    if line.last_in_paragraph { line.end } else { line.visible_end }
+}
+
+fn is_shared_wrap(line: &LineLayout, offset: usize) -> bool {
+    !line.last_in_paragraph && line.start < line.end && offset == line.end && line.visible_end == line.end
+}
+
+fn caret_on_line<P>(position: P, line: &LineLayout, offset: usize) -> VisualCaret<P> {
+    let affinity = if is_shared_wrap(line, offset) { CaretAffinity::Upstream } else { CaretAffinity::Downstream };
+    VisualCaret { position, affinity }
+}
+
+fn find_caret_line<'a>(
+    mut lines: impl Iterator<Item = (usize, &'a LineLayout)>,
+    offset: usize,
+    affinity: CaretAffinity,
+) -> Option<(usize, &'a LineLayout)> {
+    let first = lines.next()?;
+    let mut last = first;
+    for (page, line) in std::iter::once(first).chain(lines) {
+        if offset < line.start {
+            return Some(last);
+        }
+        last = (page, line);
+        if offset < line.end || (affinity == CaretAffinity::Upstream && is_shared_wrap(line, offset)) {
+            return Some(last);
+        }
+    }
+    Some(last)
+}
+
+fn caret_rect(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextMeasurer, page: usize, offset: usize) -> CaretRect {
+    let offset = offset.clamp(line.start, line.end);
+    let x = line.x + line_atom_offsets(paragraph, line, m)[offset - line.start];
+    CaretRect { page, x, y: line.y, height: line.height }
+}
+
+fn distance_to_line(line: &LineLayout, y: f32) -> f32 {
+    // At a shared y boundary, the next line owns the exact boundary point.
+    if y < line.y { line.y - y }
+    else if y >= line.y + line.height { (y - (line.y + line.height)).max(f32::EPSILON) }
+    else { 0.0 }
 }
 
 /// Positions of the boundaries between atoms, from the left edge of the line.
 pub fn line_atom_offsets(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextMeasurer) -> Vec<f32> {
+    segment_atom_offsets(line_segments(paragraph, line.start, line.end), line, m)
+}
+
+fn segment_atom_offsets(segments: impl IntoIterator<Item = LineSegment>, line: &LineLayout, m: &dyn TextMeasurer) -> Vec<f32> {
     let count = line.end - line.start;
     let mut offsets = Vec::with_capacity(count + 1);
     offsets.push(0.0);
     let mut x = 0.0;
-    for segment in line_segments(paragraph, line.start, line.end) {
+    for segment in segments {
         match segment {
             LineSegment::Text { text, style } => {
                 let origin = x;
@@ -790,10 +855,25 @@ pub fn line_atom_offsets(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextM
 }
 
 fn line_offset_at(paragraph: &Paragraph, line: &LineLayout, m: &dyn TextMeasurer, x: f32) -> usize {
-    let offsets = line_atom_offsets(paragraph, line, m);
-    let x = x - line.x;
-    offsets.windows(2).position(|w| x < (w[0] + w[1]) / 2.0)
-        .map_or(line.end, |index| line.start + index)
+    let end = line_caret_end(line);
+    let segments = line_segments(paragraph, line.start, end);
+    let mut text = String::new();
+    for segment in &segments {
+        match segment {
+            LineSegment::Text { text: run, .. } => text.push_str(run),
+            LineSegment::Image { .. } => text.push('\u{fffc}'),
+        }
+    }
+    let offsets = segment_atom_offsets(segments, line, m);
+    let mut index = 0;
+    for cluster in text.graphemes(true) {
+        let next = index + cluster.chars().count();
+        if x - line.x < (offsets[index] + offsets[next]) / 2.0 {
+            return line.start + index;
+        }
+        index = next;
+    }
+    end
 }
 
 /// Сколько абзацев верхнего уровня и атомов в документе (для статуса и тестов).
@@ -892,58 +972,88 @@ pub fn line_segments(paragraph: &Paragraph, start: usize, end: usize) -> Vec<Lin
 
 
 impl DocumentLayout {
-    /// Ячейка таблицы под точкой (x, y) на листе; позиция в тексте ячейки — ближайшая к точке.
+    /// Ячейка таблицы под точкой (x, y), без привязки к визуальной строке.
     pub fn cell_at(&self, doc: &Document, m: &dyn TextMeasurer, page: usize, x: f32, y: f32) -> Option<CellPos> {
-        let items = &self.pages.get(page)?.items;
-        for item in items {
-            let PlacedItem::Table { block, rows, .. } = item else {
-                continue;
-            };
+        self.visual_cell_at(doc, m, page, x, y).map(|caret| caret.position)
+    }
+
+    pub fn visual_cell_at(&self, doc: &Document, m: &dyn TextMeasurer, page: usize, x: f32, y: f32) -> Option<VisualCaret<CellPos>> {
+        for item in &self.pages.get(page)?.items {
+            let PlacedItem::Table { block, rows, .. } = item else { continue };
             for row in rows {
                 for cell in &row.cells {
-                    let inside = x >= cell.x && x <= cell.x + cell.width && y >= cell.y && y <= cell.y + cell.height;
-                    if !inside {
+                    if x < cell.x || x > cell.x + cell.width || y < cell.y || y > cell.y + cell.height {
                         continue;
                     }
-                    let offset = cell_text_offset(doc, m, *block, row.source_row, cell.source_cell, cell, x, y);
-                    return Some(CellPos { block: *block, row: row.source_row, col: cell.source_cell, offset });
+                    let mut position = CellPos { block: *block, row: row.source_row, col: cell.source_cell, offset: 0 };
+                    let Some(paragraph) = cell_paragraph_of(doc, position.block, position.row, position.col) else {
+                        return Some(VisualCaret::downstream(position));
+                    };
+                    let line = cell.blocks.first()?.lines.iter()
+                        .min_by(|a, b| distance_to_line(a, y).total_cmp(&distance_to_line(b, y)))?;
+                    position.offset = line_offset_at(paragraph, line, m, x);
+                    return Some(caret_on_line(position, line, position.offset));
                 }
             }
         }
         None
     }
 
-    /// Прямоугольник курсора внутри ячейки.
-    pub fn cell_caret(&self, doc: &Document, m: &dyn TextMeasurer, cell_pos: CellPos) -> Option<CaretRect> {
-        let paragraph = cell_paragraph_of(doc, cell_pos.block, cell_pos.row, cell_pos.col)?;
-        for (page_index, page) in self.pages.iter().enumerate() {
-            for item in &page.items {
-                let PlacedItem::Table { block, rows, .. } = item else {
-                    continue;
-                };
-                if *block != cell_pos.block {
-                    continue;
-                }
-                for row in rows.iter().filter(|r| r.source_row == cell_pos.row) {
-                    for cell in row.cells.iter().filter(|c| c.source_cell == cell_pos.col) {
-                        let Some(block_layout) = cell.blocks.first() else {
-                            continue;
-                        };
-                        let offset = cell_pos.offset;
-                        let line = block_layout
-                            .lines
-                            .iter()
-                            .rev()
-                            .find(|l| offset >= l.start)
-                            .or_else(|| block_layout.lines.first())?;
-                        let offset = offset.clamp(line.start, line.end);
-                        let x = line.x + line_atom_offsets(paragraph, line, m)[offset - line.start];
-                        return Some(CaretRect { page: page_index, x, y: line.y, height: line.height });
-                    }
+    fn cell_lines(&self, position: CellPos) -> Option<(usize, &[LineLayout])> {
+        for (page, layout) in self.pages.iter().enumerate() {
+            for item in &layout.items {
+                let PlacedItem::Table { block, rows, .. } = item else { continue };
+                if *block != position.block { continue; }
+                if let Some(row) = rows.iter().find(|row| row.source_row == position.row) {
+                    let cell = row.cells.iter().find(|cell| cell.source_cell == position.col)?;
+                    return Some((page, &cell.blocks.first()?.lines));
                 }
             }
         }
         None
+    }
+
+    pub fn cell_caret(&self, doc: &Document, m: &dyn TextMeasurer, cell_pos: CellPos) -> Option<CaretRect> {
+        self.visual_cell_caret(doc, m, VisualCaret::downstream(cell_pos))
+    }
+
+    pub fn visual_cell_caret(&self, doc: &Document, m: &dyn TextMeasurer, caret: VisualCaret<CellPos>) -> Option<CaretRect> {
+        let position = caret.position;
+        let paragraph = cell_paragraph_of(doc, position.block, position.row, position.col)?;
+        let (page, lines) = self.cell_lines(position)?;
+        let (_, line) = find_caret_line(lines.iter().map(|line| (page, line)), position.offset, caret.affinity)?;
+        Some(caret_rect(paragraph, line, m, page, position.offset))
+    }
+
+    pub fn visual_cell_line_bounds(&self, caret: VisualCaret<CellPos>) -> Option<(VisualCaret<CellPos>, VisualCaret<CellPos>)> {
+        let position = caret.position;
+        let (page, lines) = self.cell_lines(position)?;
+        let (_, line) = find_caret_line(lines.iter().map(|line| (page, line)), position.offset, caret.affinity)?;
+        let end = line_caret_end(line);
+        Some((
+            VisualCaret::downstream(CellPos { offset: line.start, ..position }),
+            caret_on_line(CellPos { offset: end, ..position }, line, end),
+        ))
+    }
+
+    pub fn cell_has_soft_wrap_at(&self, position: CellPos) -> bool {
+        self.cell_lines(position).is_some_and(|(_, lines)| lines.iter().any(|line| is_shared_wrap(line, position.offset)))
+    }
+
+    /// Сначала переходим по строкам текста ячейки; на краю приложение может перейти к другой ячейке.
+    pub fn visual_cell_vertical_move(
+        &self, doc: &Document, m: &dyn TextMeasurer, caret: VisualCaret<CellPos>, direction: i32, goal_x: Option<f32>,
+    ) -> Option<(VisualCaret<CellPos>, f32)> {
+        let position = caret.position;
+        let paragraph = cell_paragraph_of(doc, position.block, position.row, position.col)?;
+        let (page, lines) = self.cell_lines(position)?;
+        let (_, line) = find_caret_line(lines.iter().map(|line| (page, line)), position.offset, caret.affinity)?;
+        let current = lines.iter().position(|candidate| std::ptr::eq(candidate, line))?;
+        let target = if direction < 0 { current.checked_sub(1)? } else { current + 1 };
+        let target = lines.get(target)?;
+        let goal = goal_x.unwrap_or_else(|| caret_rect(paragraph, line, m, page, position.offset).x);
+        let offset = line_offset_at(paragraph, target, m, goal);
+        Some((caret_on_line(CellPos { offset, ..position }, target, offset), goal))
     }
 }
 
@@ -955,32 +1065,4 @@ fn cell_paragraph_of(doc: &Document, block: usize, row: usize, col: usize) -> Op
         },
         _ => None,
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cell_text_offset(
-    doc: &Document,
-    m: &dyn TextMeasurer,
-    block: usize,
-    row: usize,
-    col: usize,
-    cell: &CellLayout,
-    x: f32,
-    y: f32,
-) -> usize {
-    let Some(paragraph) = cell_paragraph_of(doc, block, row, col) else {
-        return 0;
-    };
-    let Some(block_layout) = cell.blocks.first() else {
-        return 0;
-    };
-    let line = block_layout
-        .lines
-        .iter()
-        .find(|l| y >= l.y && y < l.y + l.height)
-        .or_else(|| block_layout.lines.last());
-    let Some(line) = line else {
-        return 0;
-    };
-    line_offset_at(paragraph, line, m, x)
 }

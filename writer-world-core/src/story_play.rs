@@ -48,6 +48,7 @@ struct Node {
     body: String,
     expression: String,
     options: Vec<String>,
+    appended: Vec<String>,
     exits: Vec<Exit>,
     warnings: Vec<String>,
 }
@@ -112,10 +113,11 @@ impl Node {
         // Some earlier snapshots only store the narration in content.
         add(&c.content);
         Self {
-            kind: c.card_type.clone(),
+            kind: if super::story_graph::is_answer_card(c) && c.card_type == "jump" { "jump-with-choices".into() } else { c.card_type.clone() },
             title,
             body: lines.join("\n"),
             expression,
+            appended: normalize_choice_options(data.get(crate::story_graph::ANSWER_TAIL_KEY).unwrap_or(&Value::Null)),
             options: normalize_choice_options(data.get("choice_options").unwrap_or(&Value::Null)),
             exits: vec![],
             warnings,
@@ -230,15 +232,18 @@ impl PlaySession {
             });
         }
         for n in nodes.values_mut() {
-            if n.kind == "choice" {
+            if matches!(n.kind.as_str(), "choice" | "jump-with-choices") {
                 let rank: BTreeMap<_, _> = n
                     .options
                     .iter()
                     .enumerate()
                     .map(|(i, s)| (s.to_lowercase(), i))
                     .collect();
+                let appended: BTreeMap<_,_> = n.appended.iter().enumerate()
+                    .map(|(i,s)|(s.to_lowercase(), i+1)).collect();
                 n.exits.sort_by_key(|e| {
                     (
+                        appended.get(&e.choice.label.to_lowercase()).copied().unwrap_or(0),
                         rank.get(&e.choice.label.to_lowercase())
                             .copied()
                             .unwrap_or(usize::MAX),
@@ -362,7 +367,7 @@ impl PlaySession {
             None
         };
         for exit in &n.exits {
-            if kind.is_some_and(|k| k != exit.kind) {
+            if kind.is_some_and(|k| k != exit.kind) || (n.kind=="jump-with-choices" && !matches!(exit.kind.as_str(),"jump"|"choice")) {
                 continue;
             }
             f.choices.push(exit.choice.clone());

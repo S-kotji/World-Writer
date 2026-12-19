@@ -8,6 +8,7 @@ use writer_world_core::story_graph::normalize_choice_options;
 enum CardKind { Scene, Choice, Ending, Speech, Logic, Note }
 
 fn kind(card: &BoardCard) -> CardKind {
+    if is_answer_card(card) {return CardKind::Choice;}
     match card.card_type.as_str() {
         "scene" => CardKind::Scene,
         "choice" => CardKind::Choice,
@@ -39,7 +40,7 @@ fn card_answers(
 ) -> Vec<Answer> {
     let mut labels: Vec<_> = outgoing.iter().filter_map(|edge| {
         let target = cards.get(&edge.target_card_id)?;
-        if card.board_id != edge.board_id || card.board_id != target.board_id || story_node_type(&target.card_type).is_none() {
+        if (card.card_type=="jump" && !matches!(edge.connection_type.as_str(),"jump"|"choice")) || card.board_id != edge.board_id || card.board_id != target.board_id || story_node_type(&target.card_type).is_none() {
             return None;
         }
         let target_title = if target.title.trim().is_empty() { story_node_type(&target.card_type)?.title } else { target.title.trim() };
@@ -59,7 +60,21 @@ fn card_answers(
             Answer { title, edge_id }
         }).collect();
     answers.extend(labels.into_iter().filter(|(_,_,taken)| !taken).map(|(title,id,_)| Answer { title, edge_id: Some(id) }));
+    let appended=normalize_choice_options(fields.get(writer_world_core::story_graph::ANSWER_TAIL_KEY).unwrap_or(&Value::Null));
+    if !appended.is_empty() {
+        let rank:HashMap<_,_>=appended.into_iter().enumerate().map(|(i,s)|(s.to_lowercase(),i+1)).collect();
+        answers.sort_by_key(|row|rank.get(&row.title.to_lowercase()).copied().unwrap_or(0));
+    }
     answers
+}
+
+pub(super) fn answer_entries(card:&BoardCard,cards:&[BoardCard],edges:&[BoardConnection])->Vec<(String,Option<i64>)>{
+    let out=edges.iter().filter(|e|e.source_card_id==card.id).collect::<Vec<_>>();
+    let by_id=cards.iter().map(|c|(c.id,c)).collect();
+    card_answers(card,&card_field_values(&card.extra_json),&out,&by_id).into_iter().map(|a|(a.title,a.edge_id)).collect()
+}
+pub(super) fn answer_panel_height(rows:usize)->f64 {
+    (CARD_H+ROW_STEP*rows.saturating_sub(1) as f32) as f64
 }
 
 pub(super) const CHOICE_ROW_ANCHOR: &str = "choice-right";
@@ -69,6 +84,9 @@ const ROW_STEP: f32=25.;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CardControl {
+    AddOption,
+    EditOption(String),
+    EditBound(i64),
     SceneText,
     NoteText,
     EndingTest,
@@ -105,7 +123,7 @@ fn row_socket(card:&BoardCard,i:usize)->Point {
 /// The same fixed model rows back the drawing, pointer actions and wire starts.
 pub(super) fn choice_wire_origin(card:&BoardCard,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>,
     label:Option<&str>,edge_id:Option<i64>) -> Option<Point> {
-    if card.card_type!="choice" {return None;}
+    if !is_answer_card(card) {return None;}
     let choices=choice_rows(card,outgoing,cards);
     let i=choices.rows.iter().position(|row| match edge_id {
         Some(id)=>row.edge_id==Some(id),
@@ -118,21 +136,14 @@ fn row_has_physical_socket(row:&Answer,outgoing:&[&BoardConnection])->bool {
     row.edge_id.is_none_or(|id|outgoing.iter().any(|e|e.id==id && e.source_anchor==CHOICE_ROW_ANCHOR))
 }
 
-pub(super) fn row_socket_near(card:&BoardCard,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>,m:Point,z:f32)->bool {
-    if card.card_type!="choice" || z<0.44 {return false;}
-    choice_rows(card,outgoing,cards).rows.iter().enumerate().any(|(i,row)| {
-        let p=row_socket(card,i);
-        row_has_physical_socket(row,outgoing) && (p.x-m.x).hypot(p.y-m.y)*z<11.
-    })
-}
-
 pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnection],cards:&HashMap<i64,&BoardCard>) -> Option<CardControl> {
     if z<0.44 { return None; }
     match card.card_type.as_str() {
+        "jump" if !is_answer_card(card) && z>=0.58 && action_rect(card).contains(m) => Some(CardControl::AddOption),
         "scene" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::SceneText),
         "note" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::NoteText),
         "ending" if z>=0.58 && action_rect(card).contains(m) => Some(CardControl::EndingTest),
-        "choice" => {
+        _ if is_answer_card(card) => {
             let w=card_size(card).width;
             let x=m.x-card.x as f32;
             let y=m.y-card.y as f32;
@@ -144,8 +155,9 @@ pub(super) fn control_at(card:&BoardCard,m:Point,z:f32,outgoing:&[&BoardConnecti
                     return Some(if let Some(id)=row.edge_id {CardControl::Follow(id)} else {CardControl::ChoiceCable(row.title.clone())});
                 }
                 if z>=0.58 && x>=10. && x<=w-11. && y>=top && y<=top+ROW_H {
-                    if let Some(id)=row.edge_id {return Some(CardControl::Follow(id));}
+                    if let Some(id)=row.edge_id {return Some(if x<35. { CardControl::EditBound(id) } else { CardControl::Follow(id) });}
                     if x>=w-66. {return Some(CardControl::ChoiceCable(row.title.clone()));}
+                    return Some(CardControl::EditOption(row.title.clone()));
                 }
             }
             None
@@ -288,10 +300,20 @@ impl CardPaint {
     fn shape(&self, kind: CardKind) -> canvas::Path {
         let (w,h) = (self.size.width,self.size.height);
         let radius = match kind {
+            CardKind::Logic => return canvas::Path::new(|b| {
+                b.move_to(self.point(11.,0.));b.line_to(self.point(w-15.,0.));
+                b.line_to(self.point(w,15.));b.line_to(self.point(w,h-11.));b.line_to(self.point(w-11.,h));
+                b.line_to(self.point(0.,h));b.line_to(self.point(0.,11.));b.close();
+            }),
             CardKind::Scene => 11.,
             CardKind::Choice => 8.,
             CardKind::Note => 3.,
-            CardKind::Speech | CardKind::Logic => 8.,
+            CardKind::Speech => return canvas::Path::new(|b| {
+                b.move_to(self.point(11.,0.));b.line_to(self.point(w-11.,0.));b.quadratic_curve_to(self.point(w,0.),self.point(w,11.));
+                b.line_to(self.point(w,h-19.));b.quadratic_curve_to(self.point(w,h-8.),self.point(w-11.,h-8.));
+                b.line_to(self.point(35.,h-8.));b.line_to(self.point(23.,h));b.line_to(self.point(23.,h-8.));b.line_to(self.point(11.,h-8.));
+                b.quadratic_curve_to(self.point(0.,h-8.),self.point(0.,h-19.));b.line_to(self.point(0.,11.));b.quadratic_curve_to(self.point(0.,0.),self.point(11.,0.));b.close();
+            }),
             CardKind::Ending => {
                 // A flat entry edge and a quiet rounded close, without a second frame.
                 let l=10.; let r=(h*0.43).min(w*0.30).min(70.);
@@ -335,6 +357,20 @@ fn aspect_fit(container: f32, w: u32, h: u32) -> Size {
     Size::new(w as f32 * scale,h as f32 * scale)
 }
 
+/// Cards that do not overlap can share a renderer layer. Keep the existing
+/// painter/hit order by flushing before a new card covers any in the batch.
+#[derive(Default)]
+pub(super) struct CardPaintBatch(Vec<Rectangle>);
+
+impl CardPaintBatch {
+    pub(super) fn start_card(&mut self, bounds: Rectangle) -> bool {
+        let needs_layer = self.0.iter().any(|other| other.intersects(&bounds));
+        if needs_layer { self.0.clear(); }
+        self.0.push(bounds);
+        needs_layer
+    }
+}
+
 /// Outgoing transitions are already indexed per card, not scanned for every card.
 pub(super) fn draw_card(
     frame:&mut Frame, card:&BoardCard, z:f32, outline:Color, outline_width:f32,
@@ -355,8 +391,9 @@ pub(super) fn draw_card(
     let surface=if k==CardKind::Note {p.quiet} else {p.surface};
     let body=p.shape(k);
     let emphasized=outline!=p.line;
-    if k!=CardKind::Choice || emphasized { frame.fill(&body,surface); }
-    let hover=hover.filter(|at|node_contains(card,*at) || (at.x-card.x as f32-w).abs()*z<=11.);
+    let hover=hover.filter(|at|board_workspace::near_card(card,*at,z));
+    let show_choice_shape = hover.is_some() || active_answer.is_some();
+    if k!=CardKind::Choice || emphasized || show_choice_shape { frame.fill(&body,if k==CardKind::Choice {p.quiet} else {surface}); }
     let hovered=|r:Rectangle| hover.is_some_and(|at|r.contains(at));
     let local_action=|frame:&mut Frame,label:&str| {
         if !detailed {return;}
@@ -409,7 +446,7 @@ pub(super) fn draw_card(
             let icon=&[(14.,16.),(22.,16.),(29.,10.)];
             p.stripe(frame,icon,p.muted);
             p.stripe(frame,&[(22.,16.),(29.,22.)],p.muted);
-            p.text(frame,"РАЗВИЛКА",37.,8.,w-51.,10.,8.,p.muted,true);
+            p.text(frame,if card.card_type=="jump" {"ПЕРЕХОД / ВЫБОР"} else {"РАЗВИЛКА"},37.,8.,w-51.,10.,8.,p.muted,true);
             let name=title(card,"Что выбрать?");
             let prompt=field("choice_prompt");
             let second=detailed&&!prompt.is_empty()&&prompt!=name;
@@ -431,14 +468,21 @@ pub(super) fn draw_card(
                 if z>=0.44 {
                     // Center text independently of zoom; the port geometry stays in model units.
                     let y=top+(ROW_H-p.font_px(12.,9.)/z)*0.45;
-                    p.text(frame,&row.title,16.,y,w-if row.linked(){41.}else if detailed{88.}else{33.},12.,9.,p.ink,false);
+                    if detailed {
+                        p.round(frame,12.,top+3.,20.,16.,4.,p.row);
+                        let editing=hover.is_some_and(|m|hot && m.x-(card.x as f32)<35.);
+                        if editing {
+                            p.stripe(frame,&[(17.,top+15.),(18.,top+11.),(25.,top+5.),(28.,top+8.),(21.,top+14.),(17.,top+15.)],p.ink);
+                        } else { p.text(frame,&format!("{}",i+1),15.,y,16.,10.,8.,p.muted,true); }
+                    }
+                    p.text(frame,&row.title,if detailed{38.}else{16.},y,w-if row.linked(){if detailed{63.}else{41.}}else if detailed{110.}else{33.},12.,9.,p.ink,false);
                     if row.linked() && !row_has_physical_socket(row,outgoing) {
                         p.stripe(frame,&[(w-22.,top+7.),(w-18.,top+11.),(w-22.,top+15.)],p.muted);
                     }
                 } else {
                     p.rect(frame,16.,top+10.,(w-36.)*0.68,1.4/z.max(0.25),p.line);
                 }
-                if z>=0.44 && row_has_physical_socket(row,outgoing) {
+                if z>=0.44 && (active_answer.is_some() || hover.is_some_and(|m|board_workspace::near_card(card,m,z))) && row_has_physical_socket(row,outgoing) {
                     let center=p.point(w,top+ROW_H*0.5);
                     let radius=if hot||armed {6.2} else {4.0};
                     let stroke=if hot||armed {board_accent()} else {p.muted};
@@ -457,7 +501,7 @@ pub(super) fn draw_card(
             }
             if list.rows.is_empty() {
                 p.round(frame,8.,CHOICE_TITLE_BOTTOM,w-13.,ROW_H,5.,p.row);
-                if detailed {p.text(frame,"Добавьте варианты в свойствах",16.,CHOICE_TITLE_BOTTOM+4.,w-32.,11.,9.,p.muted,false);}
+                if detailed {p.text(frame,"ПКМ → Добавить выбор",16.,CHOICE_TITLE_BOTTOM+4.,w-32.,11.,9.,p.muted,false);}
             } else if list.hidden>0 && detailed {
                 let y=row_top(list.rows.len()).min(h-20.);
                 p.round(frame,8.,y,(w-16.).min(66.),17.,5.,p.row);
@@ -508,10 +552,12 @@ pub(super) fn draw_card(
                 p.stripe(frame,&[(15.,17.),(19.,11.),(19.,17.)],p.muted);
                 p.stripe(frame,&[(22.,17.),(26.,11.),(26.,17.)],p.muted);
             } else {
-                let diamond=canvas::Path::new(|b| {
-                    b.move_to(p.point(21.,8.));b.line_to(p.point(28.,15.));b.line_to(p.point(21.,22.));b.line_to(p.point(14.,15.));b.close();
-                });
-                frame.stroke(&diamond,canvas::Stroke::default().with_color(p.muted).with_width(z.max(1.)));
+                match card.card_type.as_str() {
+                    "jump" => {p.stripe(frame,&[(14.,20.),(18.,20.),(18.,12.),(28.,12.)],p.ink);p.stripe(frame,&[(24.,8.),(28.,12.),(24.,16.)],p.ink);}
+                    "instruction" => {for (n,l) in [13.,8.,11.].into_iter().enumerate(){let y=10.+5.*n as f32;p.stripe(frame,&[(14.,y),(14.+l,y)],p.ink);}}
+                    "hub" => {for y in [8.,15.,22.] {p.stripe(frame,&[(14.,15.),(21.,15.),(27.,y)],p.ink);}}
+                    _ => {p.stripe(frame,&[(14.,15.),(21.,8.),(28.,15.),(21.,22.),(14.,15.)],p.ink);}
+                }
             }
             p.text(frame,caption,35.,9.,w-48.,10.,8.,p.muted,true);
             let x=14.;
@@ -524,7 +570,8 @@ pub(super) fn draw_card(
                 if !speaker.is_empty(){
                     p.text(frame,speaker,x,y,w-x-12.,11.,9.,p.muted,true);
                     p.passage(frame,preview,x,y+18.,w-x-14.,2);
-                } else {p.passage(frame,preview,x,y,w-x-14.,3);}
+                } else {p.passage(frame,preview,x,y,w-x-14.,if card.card_type=="jump"{2}else{3});}
+                if card.card_type=="jump" {local_action(frame,"Добавить выбор");}
             }
         }
     }
@@ -533,41 +580,10 @@ pub(super) fn draw_card(
         for (x,y,dx,dy) in [(0.,0.,1.,1.),(w,0.,-1.,1.),(0.,h,1.,-1.),(w,h,-1.,-1.)] {
             p.stripe(frame,&[(x+dx*11.,y),(x,y),(x,y+dy*11.)],p.muted);
         }
-    } else if k!=CardKind::Choice || emphasized {
+    } else if k!=CardKind::Choice || emphasized || show_choice_shape {
         frame.stroke(&body,canvas::Stroke::default().with_color(outline).with_width(outline_width));
     }
     surface
-}
-
-/// A faint guide associates detached choice rows with an occupied legacy
-/// anchor. It is not a transition and never changes the anchor or hit area.
-pub(super) fn draw_choice_anchor_guide(
-    frame:&mut Frame, card:&BoardCard, side:&str, z:f32,
-    outgoing:&[&BoardConnection], cards:&HashMap<i64,&BoardCard>,
-) {
-    if side=="top" { return; }
-    let p=CardPaint::new(card,z);
-    let list=choice_rows(card,outgoing,cards);
-    let (w,h)=(p.size.width,p.size.height);
-    let visible_bottom=row_top(list.rows.len().saturating_sub(1))+ROW_H;
-    let bottom=if list.hidden>0 && z>=0.58 {visible_bottom.max(row_top(list.rows.len()).min(h-20.)+17.)}
-        else {visible_bottom};
-    let thickness=1./z;
-    let dash=|frame:&mut Frame,x:f32,a:f32,b:f32| {
-        let mut y=a;
-        while y<b {
-            p.rect(frame,x-thickness*0.5,y,thickness,(b-y).min(2.5/z),p.muted);
-            y+=5./z;
-        }
-    };
-    if side=="bottom" {
-        dash(frame,w*0.5,bottom+1.,h);
-    } else if h*0.5>64. {
-        let inset=if side=="left" {8.} else {w-5.};
-        if h*0.5>bottom { dash(frame,inset,bottom+1.,h*0.5); }
-        let (x,width)=if side=="left" {(0.,inset)} else {(inset,w-inset)};
-        p.rect(frame,x,h*0.5-thickness*0.5,width,thickness,p.muted);
-    }
 }
 
 pub(super) fn terminal_port(frame: &mut Frame, point: Point, radius: f32, stroke: Color, fill: Color) {
@@ -643,6 +659,19 @@ mod tests {
         e.source_anchor=CHOICE_ROW_ANCHOR.into();
         assert_eq!(choice_wire_origin(&c,&[&e],&cards,None,Some(e.id)),None);
         assert_eq!(board_edge_origin(&c,&e,1.,&[&e],&cards),graph_anchor_point(&c,"right"));
+    }
+
+    #[test]
+    fn overlap_flushes_a_paint_batch_without_layering_disjoint_cards() {
+        let rect = |x, y| Rectangle::new(Point::new(x, y), Size::new(120., 60.));
+        let mut batch = CardPaintBatch::default();
+        assert!(!batch.start_card(rect(0., 0.)));
+        assert!(!batch.start_card(rect(300., 0.)));
+        assert!(batch.start_card(rect(95., 36.)));
+        // The old batch is behind the new one; meeting an old card alone
+        // does not prevent batching with the current one.
+        assert!(!batch.start_card(rect(300., 2.)));
+        assert!(batch.start_card(rect(304., 30.)));
     }
 
     #[test]
