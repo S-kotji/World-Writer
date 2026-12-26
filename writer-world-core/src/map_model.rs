@@ -147,7 +147,14 @@ impl MapData {
     }
 
     pub fn save(&self, db: &ProjectDatabase) -> Result<()> {
-        db.set_project_setting(&format!("{SETTING_KEY}{}", db.map_suffix()), &self.to_value())
+        db.write_map_workspace_verified(None, self.to_value(), |value, _| Ok(value))
+    }
+
+    /// The editor's file identity and workspace setting are checked and written
+    /// in the same SQLite transaction. A concurrent repoint/delete must not
+    /// redirect a mutation into a stale workspace.
+    pub fn save_for_file(&self, db: &ProjectDatabase, file_id: i64) -> Result<()> {
+        db.write_map_workspace_verified(Some(file_id), self.to_value(), |value, _| Ok(value))
     }
 
     pub fn marker(&self, id: &str) -> Option<&MapMarker> {

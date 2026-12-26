@@ -47,7 +47,11 @@ fn qt_document_is_parsed_into_blocks() {
     assert_eq!((doc.default_font_family.as_str(), doc.default_font_size_pt), ("Arial", 12.0));
 
     let first = paragraph(&doc, 0);
-    assert_eq!(first.style, Paragraph::with_defaults().style);
+    // В исходном Qt HTML явно указано 24px, хотя новые абзацы теперь создаются без красной строки.
+    assert_eq!(first.style, ParagraphStyle {
+        text_indent: Some(24.0),
+        ..Paragraph::with_defaults().style
+    });
     assert_eq!(
         runs(first),
         vec![
@@ -73,6 +77,25 @@ fn qt_document_is_parsed_into_blocks() {
     }
 
     assert!(paragraph(&doc, 2).inlines.is_empty());
+}
+
+
+#[test]
+fn imported_explicit_text_indent_and_absent_indent_survive_html_round_trip() {
+    let doc = Document::from_html(r#"<p style="text-indent:24px;">Старый</p><p style="text-indent:0px;">Нулевой</p><p>Не задан</p>"#);
+    let expected = [Some(24.0), Some(0.0), None];
+    let indent_values = |doc: &Document| (0..3).map(|i| paragraph(doc, i).style.text_indent).collect::<Vec<_>>();
+    assert_eq!(indent_values(&doc), expected);
+    let html = doc.to_html();
+    assert_eq!(html.matches("text-indent:24px;").count(), 1);
+    assert_eq!(html.matches("text-indent:0px;").count(), 1);
+    assert_eq!(html.matches("text-indent:").count(), 2);
+    let restored = Document::from_html(&html);
+    assert_eq!(indent_values(&restored), expected);
+    assert_eq!(restored, doc);
+    let new_doc = Document::empty();
+    assert_eq!(paragraph(&new_doc, 0).style.text_indent, Some(0.0));
+    assert_eq!(paragraph(&Document::from_html(&new_doc.to_html()), 0).style.text_indent, Some(0.0));
 }
 
 #[test]

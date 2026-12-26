@@ -9,8 +9,9 @@ use crate::html::{self, attr, escape_attr, escape_text, Token};
 
 pub const DEFAULT_FONT_FAMILY: &str = "Arial";
 pub const DEFAULT_FONT_SIZE_PT: f32 = 12.0;
-/// Стиль абзаца по умолчанию в Python-редакторе: `p { margin-bottom: 5px; text-indent: 24px; }`.
+/// Отступ после абзаца, совместимый с прежним Python-редактором.
 pub const DEFAULT_MARGIN_BOTTOM_PX: f32 = 5.0;
+/// Новые абзацы без красной строки. Явный отступ из старого HTML сохраняется при чтении и записи.
 pub const DEFAULT_TEXT_INDENT_PX: f32 = 0.0;
 
 const PAGE_BREAK_HTML: &str = "<div data-ww-manual-page-break=\"1\"></div>\n";

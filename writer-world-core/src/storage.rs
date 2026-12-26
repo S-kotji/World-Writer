@@ -18,6 +18,16 @@ use crate::story_graph::Utterance;
 
 pub const DEFAULT_CATEGORIES: [&str; 5] = ["Персонажи", "Локации", "Предметы", "Организации", "Крафты"];
 
+/// Ошибка имени категории должна быть понятна пользователю; прочие ошибки SQLite не скрываем.
+fn category_write_error(error: rusqlite::Error) -> Error {
+    match &error {
+        rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
+            Error::validation("Категория с таким названием уже существует")
+        }
+        _ => Error::Sqlite(error),
+    }
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS project_meta (
     key TEXT PRIMARY KEY,
@@ -399,9 +409,85 @@ impl ProjectDatabase {
             return Ok(());
         }
         if set.run_affected(&self.conn, "pages", page_id, true)? == 0 {
-            return Err(Error::validation("Страница для сохранения больше не существует."));
+            return Err(Error::validation("Страница не обновлена: запись отсутствует или изменение отклонено"));
         }
         Ok(())
+    }
+
+    pub fn page_exists(&self, page_id: i64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [page_id], |r| r.get(0))?)
+    }
+
+    /// Explicit recovery of the editor buffer after its original row disappeared.
+    /// The missing-row check and exact-content insert share one transaction.
+    pub fn recover_deleted_page(&self, missing_id: i64, title: &str, content: &str) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [missing_id], |r| r.get(0))?;
+        if exists {
+            return Err(Error::validation("Исходная страница существует. Сохраните её обычным способом."));
+        }
+        let next: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS NULL", [], |r| r.get(0))?;
+        let title = title.trim();
+        let title = if title.is_empty() { "Восстановленная страница" } else { title };
+        let affected = tx.execute("INSERT INTO pages(parent_id, node_type, title, content, sort_order) VALUES(NULL, 'page', ?1, ?2, ?3)",
+            params![title, content, next])?;
+        if affected != 1 {
+            return Err(Error::validation("Не удалось создать восстановленную страницу"));
+        }
+        let id = tx.last_insert_rowid();
+        let actual: Option<Page> = tx.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
+        if id == missing_id || !actual.is_some_and(|p| p.content == content && p.node_type == "page" && p.title == title
+            && p.parent_id.is_none() && p.sort_order == next) {
+            return Err(Error::validation("Не удалось проверить содержимое восстановленной страницы"));
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// User-requested tree deletion. Never delete the last ordinary text page,
+    /// and never mistake an externally missing active row for a local deletion.
+    /// Return the exact replacement only if this deletion removes the active page.
+    pub fn delete_page_preserving_editor(&self, page_id: i64, active_id: i64) -> Result<Option<Page>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let active_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1)", [active_id], |r| r.get(0))?;
+        if !active_exists {
+            return Err(Error::validation("Текущая страница отсутствует"));
+        }
+        let (active_removed, replacement): (bool, Option<i64>) = tx.query_row(
+            "WITH RECURSIVE removed(id) AS (
+                SELECT id FROM pages WHERE id = ?1
+                UNION SELECT p.id FROM pages p JOIN removed r ON p.parent_id = r.id
+             )
+             SELECT EXISTS(SELECT 1 FROM removed WHERE id = ?2),
+                (SELECT id FROM pages WHERE node_type = 'page' AND substr(content, 1, 3) <> 'ww:'
+                 AND id NOT IN (SELECT id FROM removed)
+                 ORDER BY COALESCE(parent_id, 0), sort_order, title COLLATE NOCASE LIMIT 1)",
+            params![page_id, active_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let Some(replacement_id) = replacement else {
+            return Err(Error::validation("Нельзя удалить последнюю текстовую страницу проекта"));
+        };
+        if tx.execute("DELETE FROM pages WHERE id = ?1", [page_id])? != 1 {
+            return Err(Error::validation("Элемент не найден или удаление отклонено"));
+        }
+        let (target_exists, active_exists): (bool, bool) = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1), EXISTS(SELECT 1 FROM pages WHERE id = ?2)",
+            params![page_id, active_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if target_exists || active_exists == active_removed {
+            return Err(Error::validation("Не удалось проверить удаление страницы"));
+        }
+        let replacement = if active_removed {
+            Some(tx.query_row("SELECT * FROM pages WHERE id = ?1 AND node_type = 'page' AND substr(content, 1, 3) <> 'ww:'",
+                [replacement_id], page_from_row).optional()?
+                .ok_or_else(|| Error::validation("Не удалось проверить оставшуюся текстовую страницу"))?)
+        } else {
+            // Deleting another file must not load a potentially huge chapter body.
+            let remains: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 AND node_type = 'page' AND substr(content, 1, 3) <> 'ww:')",
+                [replacement_id], |r| r.get(0))?;
+            if !remains { return Err(Error::validation("Не удалось проверить оставшуюся текстовую страницу")); }
+            None
+        };
+        tx.commit()?;
+        Ok(replacement)
     }
 
     fn sibling_ids(&self, parent: Option<i64>) -> Result<Vec<i64>> {
@@ -509,7 +595,7 @@ impl ProjectDatabase {
         self.conn.execute(
             "INSERT INTO world_categories(name, is_default, sort_order) VALUES(?1, 0, ?2)",
             params![clean, next],
-        )?;
+        ).map_err(category_write_error)?;
         Ok(self.conn.last_insert_rowid())
     }
 
@@ -522,7 +608,7 @@ impl ProjectDatabase {
         self.conn.execute(
             "UPDATE world_categories SET name = ?1 WHERE id = ?2 AND is_default = 0",
             params![clean, category_id],
-        )?;
+        ).map_err(category_write_error)?;
         Ok(())
     }
 
@@ -662,6 +748,142 @@ impl ProjectDatabase {
             Ok(value) => value,
             Err(_) => serde_json::Value::String(raw),
         }))
+    }
+
+    /// Commit the map workspace and optional exact file binding atomically.
+    /// The merge hook sees the previous raw JSON in the same transaction, so the
+    /// Beta.8 editor can preserve unknown legacy fields without an external read
+    /// race. Other project settings keep their existing API and semantics.
+    pub fn write_map_workspace_verified(
+        &self, file_id: Option<i64>, value: serde_json::Value,
+        merge: impl FnOnce(serde_json::Value, Option<&serde_json::Value>) -> Result<serde_json::Value>,
+    ) -> Result<()> {
+        self.write_bound_map_workspace(file_id, false, value, merge)
+    }
+
+    /// The pre-file atlas is a real legacy workspace, not a blank lazy map.
+    /// Refuse to overwrite a newly created map file or resurrect a removed atlas.
+    pub fn write_legacy_map_workspace_verified(
+        &self, value: serde_json::Value,
+        merge: impl FnOnce(serde_json::Value, Option<&serde_json::Value>) -> Result<serde_json::Value>,
+    ) -> Result<()> {
+        self.write_bound_map_workspace(None, true, value, merge)
+    }
+
+    fn write_bound_map_workspace(
+        &self, file_id: Option<i64>, legacy: bool, value: serde_json::Value,
+        merge: impl FnOnce(serde_json::Value, Option<&serde_json::Value>) -> Result<serde_json::Value>,
+    ) -> Result<()> {
+        let suffix = self.map_suffix();
+        let key = format!("{}{}", crate::map_model::SETTING_KEY, suffix);
+        let tx = self.conn.unchecked_transaction()?;
+        if legacy {
+            let competing_file: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pages WHERE node_type = 'page' AND substr(content, 1, 7) = 'ww:map:')",
+                [], |r| r.get(0))?;
+            let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_map'", [], |r| r.get(0)).optional()?;
+            let legacy_retired = match flag.as_deref() {
+                None => false,
+                Some(raw) => serde_json::from_str::<bool>(raw).map_err(|_| Error::validation("Неизвестный формат признака первой карты"))?,
+            };
+            if !suffix.is_empty() || competing_file || legacy_retired {
+                return Err(Error::validation("Атлас изменился. Откройте карту снова."));
+            }
+        }
+        if let Some(id) = file_id {
+            let marker = format!("ww:map:{suffix}");
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pages WHERE id = ?1 AND node_type = 'page' AND content = ?2)",
+                params![id, marker], |r| r.get(0))?;
+            if !exists {
+                return Err(Error::validation("Исходная карта удалена или переназначена"));
+            }
+        }
+        let previous_raw: Option<String> = tx.query_row(
+            "SELECT value FROM project_meta WHERE key = ?1", [&key], |r| r.get(0)).optional()?;
+        if legacy && previous_raw.is_none() {
+            return Err(Error::validation("Исходный атлас удалён. Откройте карту снова."));
+        }
+        let previous = previous_raw.map(|raw| serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::Value::String(raw)));
+        let encoded = serde_json::to_string(&merge(value, previous.as_ref())?)?;
+        let before = tx.total_changes();
+        let affected = tx.execute(
+            "INSERT INTO project_meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![&key, &encoded],
+        )?;
+        let exact: Option<bool> = tx.query_row("SELECT value = ?2 FROM project_meta WHERE key = ?1",
+            params![&key, &encoded], |r| r.get(0)).optional()?;
+        if affected != 1 || exact != Some(true) || tx.total_changes().checked_sub(before) != Some(1) {
+            return Err(Error::validation("Запись карты не сохранена: изменение отклонено"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Create a map file and retirement flag atomically. An optional initial
+    /// workspace is the first actual mutation of a blank atlas; its file,
+    /// flag and content must either all be committed or all be rolled back.
+    pub fn create_map_file_verified(&self, parent_id: Option<i64>, initial: Option<serde_json::Value>) -> Result<(i64, String)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let existing: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pages WHERE node_type = 'page' AND substr(content, 1, 7) = 'ww:map:')",
+            [], |r| r.get(0))?;
+        let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_map'", [], |r| r.get(0)).optional()?;
+        let retired = match flag.as_deref() {
+            None => false,
+            Some(raw) => serde_json::from_str::<bool>(raw).map_err(|_| Error::validation("Неизвестный формат признака первой карты"))?,
+        };
+        if initial.is_some() && existing {
+            return Err(Error::validation("Файл карты уже появился. Откройте карту снова."));
+        }
+        let first = !retired && !existing;
+        if initial.is_some() && first {
+            let legacy_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM project_meta WHERE key = ?1)",
+                [crate::map_model::SETTING_KEY], |r| r.get(0))?;
+            if legacy_exists {
+                return Err(Error::validation("Атлас уже содержит данные. Откройте карту снова."));
+            }
+        }
+        let sort_order: i64 = tx.query_row("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM pages WHERE parent_id IS ?1",
+            [parent_id], |r| r.get(0))?;
+        let before = tx.total_changes();
+        if tx.execute("INSERT INTO pages(parent_id, node_type, title, sort_order) VALUES(?1, 'page', 'Карта', ?2)",
+            params![parent_id, sort_order])? != 1 {
+            return Err(Error::validation("Файл карты не создан"));
+        }
+        let id = tx.last_insert_rowid();
+        let suffix = if first { String::new() } else { format!(":{id}") };
+        let marker = format!("ww:map:{suffix}");
+        if tx.execute("UPDATE pages SET content = ?2 WHERE id = ?1", params![id, marker])? != 1
+            || tx.execute("INSERT INTO project_meta(key, value) VALUES('ww_first_map', 'true') ON CONFLICT(key) DO UPDATE SET value = excluded.value", [])? != 1
+        {
+            return Err(Error::validation("Файл карты не сохранён"));
+        }
+        let mut expected_writes = 3;
+        let mut expected_workspace = None;
+        if let Some(value) = initial {
+            let key = format!("{}{}", crate::map_model::SETTING_KEY, suffix);
+            let encoded = serde_json::to_string(&value)?;
+            // This must be a new workspace, not an upsert of somebody else's data.
+            if tx.execute("INSERT INTO project_meta(key, value) VALUES(?1, ?2)", params![key, encoded])? != 1 {
+                return Err(Error::validation("Данные новой карты не сохранены"));
+            }
+            expected_writes += 1;
+            expected_workspace = Some((key, encoded));
+        }
+        let page = tx.query_row("SELECT * FROM pages WHERE id = ?1", [id], page_from_row).optional()?;
+        let flag: Option<String> = tx.query_row("SELECT value FROM project_meta WHERE key = 'ww_first_map'", [], |r| r.get(0)).optional()?;
+        let exact_workspace = match expected_workspace {
+            Some((key, encoded)) => tx.query_row("SELECT value = ?2 FROM project_meta WHERE key = ?1", params![key, encoded], |r| r.get::<_, bool>(0)).optional()? == Some(true),
+            None => true,
+        };
+        if !page.is_some_and(|p| p.node_type == "page" && p.title == "Карта" && p.parent_id == parent_id && p.sort_order == sort_order && p.content == marker)
+            || flag.as_deref() != Some("true") || !exact_workspace
+            || tx.total_changes().checked_sub(before) != Some(expected_writes)
+        {
+            return Err(Error::validation("Не удалось проверить создание файла карты"));
+        }
+        tx.commit()?;
+        Ok((id, suffix))
     }
 
     pub fn set_project_setting(&self, key: &str, value: &serde_json::Value) -> Result<()> {

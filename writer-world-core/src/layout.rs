@@ -5,7 +5,7 @@
 
 use crate::a4_layout::{A4_HEIGHT_PX, A4_PAGE_MARGIN_PX, A4_WIDTH_PX};
 use crate::document::*;
-use crate::editor::{paragraph_len, CaretAffinity, CellPos, Position, VisualCaret};
+use crate::editor::{paragraph_len, same_paragraph_bits, CaretAffinity, CellPos, Position, VisualCaret};
 use unicode_segmentation::UnicodeSegmentation;
 use crate::html::attr;
 
@@ -456,6 +456,214 @@ fn paragraph_geometry(
     }
 }
 
+// ---- Cache of paragraph line geometry (not absolute pagination) ------------------------------
+
+const DEFAULT_PARAGRAPH_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedParagraph {
+    source: Paragraph,
+    geometry: ParaGeometry,
+}
+
+/// Count all owned heap capacities of the snapshot, including nested strings and inline storage.
+fn paragraph_heap_bytes(p: &Paragraph) -> usize {
+    let mut bytes = p.inlines.capacity().saturating_mul(std::mem::size_of::<Inline>())
+        .saturating_add(p.style.background.as_ref().map_or(0, String::capacity));
+    for inline in &p.inlines {
+        let extra = match inline {
+            Inline::Text { text, style } => {
+                [style.color.as_ref(), style.font_family.as_ref(), style.link.as_ref()]
+                    .into_iter().flatten().fold(text.capacity(), |sum, s| sum.saturating_add(s.capacity()))
+            }
+            Inline::Image { src, .. } => src.capacity(),
+            Inline::LineBreak => 0,
+        };
+        bytes = bytes.saturating_add(extra);
+    }
+    bytes
+}
+
+fn geometry_heap_bytes(g: &ParaGeometry) -> usize {
+    g.lines.capacity().saturating_mul(std::mem::size_of::<(RawLine, f32)>())
+}
+
+impl CachedParagraph {
+    fn heap_bytes(&self) -> usize {
+        paragraph_heap_bytes(&self.source).saturating_add(geometry_heap_bytes(&self.geometry))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ParagraphCacheStats {
+    pub hits: usize,
+    pub misses: usize,
+    /// Retained allocated capacities, including entry storage, paragraph snapshots, and wrapped lines.
+    pub allocated_bytes: usize,
+}
+
+struct ParagraphCacheStorage {
+    entries: Vec<Option<CachedParagraph>>,
+    budget: usize,
+    stats: ParagraphCacheStats,
+}
+
+impl ParagraphCacheStorage {
+    fn new(budget: usize) -> Self {
+        Self { entries: Vec::new(), budget, stats: ParagraphCacheStats::default() }
+    }
+
+    fn clear(&mut self) {
+        self.entries = Vec::new();
+        self.stats = ParagraphCacheStats::default();
+    }
+
+    fn entry_matches(entry: &Option<CachedParagraph>, block: &Block) -> bool {
+        match (entry, block) {
+            (Some(entry), Block::Paragraph(p)) => same_paragraph_bits(&entry.source, p),
+            (None, Block::Paragraph(_)) => false,
+            (None, _) => true,
+            _ => false,
+        }
+    }
+
+    fn prepare(&mut self, blocks: &[Block]) {
+        self.stats.hits = 0;
+        self.stats.misses = 0;
+        let len = blocks.len();
+        let slot_size = std::mem::size_of::<Option<CachedParagraph>>();
+        if len.saturating_mul(slot_size) > self.budget {
+            self.clear();
+            return;
+        }
+        let old_len = self.entries.len();
+        // On splits/merges/inserts/deletes, move the exact common suffix to its new indices.
+        // Equal-length edits reconcile every slot independently (including multi-paragraph formatting).
+        if old_len != len {
+            let prefix = self.entries.iter().zip(blocks).take_while(|(entry, block)| Self::entry_matches(entry, block)).count();
+            let suffix = self.entries.iter().rev().zip(blocks.iter().rev())
+                .take(old_len.min(len).saturating_sub(prefix))
+                .take_while(|(entry, block)| Self::entry_matches(entry, block)).count();
+            if len > old_len {
+                // Room for larger index storage can be recovered by abandoning the old cache.
+                let heap = self.stats.allocated_bytes.saturating_sub(self.entries.capacity().saturating_mul(slot_size));
+                if heap.saturating_add(len.saturating_mul(slot_size)) > self.budget {
+                    self.clear();
+                    self.entries.reserve_exact(len);
+                    self.entries.resize_with(len, || None);
+                } else {
+                    self.entries.reserve_exact(len.saturating_sub(old_len));
+                    self.entries.resize_with(len, || None);
+                    for i in (0..suffix).rev() {
+                        self.entries.swap(old_len - suffix + i, len - suffix + i);
+                    }
+                }
+            } else {
+                for i in 0..suffix {
+                    self.entries.swap(old_len - suffix + i, len - suffix + i);
+                }
+                self.entries.truncate(len);
+                // Do not retain a large previous index after major deletions.
+                if len < self.entries.capacity() / 2 { self.entries.shrink_to_fit(); }
+            }
+        }
+        let mut bytes = self.entries.capacity().saturating_mul(slot_size);
+        if bytes > self.budget {
+            self.clear();
+            return;
+        }
+        for (entry, block) in self.entries.iter_mut().zip(blocks) {
+            if !Self::entry_matches(entry, block) { *entry = None; }
+            if let Some(item) = entry {
+                let size = item.heap_bytes();
+                if bytes.saturating_add(size) <= self.budget {
+                    bytes += size;
+                } else {
+                    *entry = None;
+                }
+            }
+        }
+        self.stats.allocated_bytes = bytes;
+    }
+
+    fn geometry<'a>(&'a mut self, index: usize, paragraph: &Paragraph, config: &LayoutConfig, m: &dyn TextMeasurer) -> Geometry<'a> {
+        let content_width = config.page_width - 2.0 * config.margin;
+        if let Some(slot) = self.entries.get_mut(index) {
+            // prepare() compares every retained entry; keep an exact check here as well.
+            if slot.as_ref().is_some_and(|entry| same_paragraph_bits(&entry.source, paragraph)) {
+                self.stats.hits += 1;
+                return Geometry::Borrowed(&slot.as_ref().unwrap().geometry);
+            }
+            self.stats.misses += 1;
+            if let Some(old) = slot.take() {
+                self.stats.allocated_bytes = self.stats.allocated_bytes.saturating_sub(old.heap_bytes());
+            }
+            let geometry = paragraph_geometry(paragraph, config.margin, content_width, config, m);
+            let estimated = paragraph_heap_bytes(paragraph).saturating_add(geometry_heap_bytes(&geometry));
+            if self.stats.allocated_bytes.saturating_add(estimated) <= self.budget {
+                let entry = CachedParagraph { source: paragraph.clone(), geometry };
+                let actual = entry.heap_bytes();
+                if self.stats.allocated_bytes.saturating_add(actual) <= self.budget {
+                    self.stats.allocated_bytes += actual;
+                    *slot = Some(entry);
+                    return Geometry::Borrowed(&slot.as_ref().unwrap().geometry);
+                }
+                return Geometry::Owned(entry.geometry);
+            }
+            Geometry::Owned(geometry)
+        } else {
+            self.stats.misses += 1;
+            Geometry::Owned(paragraph_geometry(paragraph, config.margin, content_width, config, m))
+        }
+    }
+}
+
+enum Geometry<'a> {
+    Borrowed(&'a ParaGeometry),
+    Owned(ParaGeometry),
+}
+
+impl std::ops::Deref for Geometry<'_> {
+    type Target = ParaGeometry;
+    fn deref(&self) -> &ParaGeometry {
+        match self { Self::Borrowed(value) => value, Self::Owned(value) => value }
+    }
+}
+
+/// Incremental paragraph wrapping. The cache owns one stable text measurer; create a new cache
+/// when the measuring environment changes. Paper/config changes automatically invalidate entries.
+/// Tables and pagination itself are always rebuilt using the reference algorithm.
+pub struct ParagraphLayoutCache<M: TextMeasurer> {
+    measurer: M,
+    storage: ParagraphCacheStorage,
+    config: Option<LayoutConfig>,
+}
+
+impl<M: TextMeasurer> ParagraphLayoutCache<M> {
+    pub fn new(measurer: M) -> Self {
+        Self::with_budget(measurer, DEFAULT_PARAGRAPH_CACHE_BYTES)
+    }
+
+    pub fn with_budget(measurer: M, budget: usize) -> Self {
+        Self { measurer, storage: ParagraphCacheStorage::new(budget), config: None }
+    }
+
+    pub fn clear(&mut self) {
+        self.storage.clear();
+        self.config = None;
+    }
+
+    pub fn stats(&self) -> ParagraphCacheStats { self.storage.stats }
+
+    pub fn compute(&mut self, doc: &Document, config: LayoutConfig) -> DocumentLayout {
+        if self.config != Some(config) {
+            self.clear();
+            self.config = Some(config);
+        }
+        self.storage.prepare(&doc.blocks);
+        DocumentLayout::compute_impl(doc, config, &self.measurer, Some(&mut self.storage))
+    }
+}
+
 // ---- Таблицы ------------------------------------------------------------------------------------
 
 struct CellTemplate {
@@ -607,6 +815,11 @@ fn start_page(pages: &mut Vec<PageLayout>, y: &mut f32, previous_bottom: &mut f3
 
 impl DocumentLayout {
     pub fn compute(doc: &Document, config: LayoutConfig, m: &dyn TextMeasurer) -> DocumentLayout {
+        Self::compute_impl(doc, config, m, None)
+    }
+
+    fn compute_impl(doc: &Document, config: LayoutConfig, m: &dyn TextMeasurer,
+        mut cache: Option<&mut ParagraphCacheStorage>) -> DocumentLayout {
         let content_height = config.page_height - 2.0 * config.margin;
         let content_width = config.page_width - 2.0 * config.margin;
         let mut pages = vec![PageLayout::default()];
@@ -625,11 +838,14 @@ impl DocumentLayout {
                     if paragraph.style.page_break_before && page_has_content {
                         start_page(&mut pages, &mut y, &mut previous_bottom);
                     }
-                    let geometry = paragraph_geometry(paragraph, config.margin, content_width, &config, m);
+                    let geometry = match cache.as_deref_mut() {
+                        Some(cache) => cache.geometry(index, paragraph, &config, m),
+                        None => Geometry::Owned(paragraph_geometry(paragraph, config.margin, content_width, &config, m)),
+                    };
                     let marker = list_marker(&doc.blocks, index);
                     let count = geometry.lines.len();
                     let mut placed: Vec<LineLayout> = Vec::new();
-                    for (i, (raw, line_x)) in geometry.lines.into_iter().enumerate() {
+                    for (i, (raw, line_x)) in geometry.lines.iter().enumerate() {
                         let first_gap = if y > 0.0 { previous_bottom.max(geometry.top) } else { geometry.top };
                         let mut gap = if i == 0 { first_gap } else { 0.0 };
                         if y > 0.0 && y + gap + raw.height > content_height {
@@ -641,7 +857,7 @@ impl DocumentLayout {
                             start: raw.start,
                             end: raw.end,
                             visible_end: raw.visible_end,
-                            x: line_x,
+                            x: *line_x,
                             y: config.margin + y + gap,
                             width: raw.text_width,
                             height: raw.height,

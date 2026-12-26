@@ -319,3 +319,44 @@ fn cursor_color_reflects_pending_typing_color_without_rewriting_existing_text() 
     editor.set_cursor(Position { block: 0, offset: 4 }, false);
     assert_eq!(editor.cursor_color(), None);
 }
+
+#[test]
+fn document_revision_tracks_mutations_and_replacement_but_not_cursor_or_pending_style() {
+    let mut ed = editor("<p>АБВ</p><p>ГД</p>");
+    let initial = ed.document_revision();
+    let instance = ed.document_instance();
+    ed.set_cursor(pos(0, 1), false);
+    ed.move_right(true);
+    ed.move_left(false);
+    ed.toggle_bold(); // No selection: only the pending typing style changes.
+    assert_eq!(ed.document_revision(), initial);
+    assert!(!ed.undo());
+    assert_eq!(ed.document_revision(), initial);
+
+    ed.insert_text("X");
+    let typed = ed.document_revision();
+    assert_ne!(typed, initial);
+    ed.insert_text("Y"); // Coalesced typing still invalidates the layout on each edit.
+    let coalesced = ed.document_revision();
+    assert_ne!(coalesced, typed);
+    assert!(ed.undo());
+    let undone = ed.document_revision();
+    assert_ne!(undone, coalesced);
+    assert!(ed.redo());
+    assert_ne!(ed.document_revision(), undone);
+
+    ed.set_cursor(pos(0, 0), false);
+    ed.set_cursor(pos(0, 2), true);
+    let before_format = ed.document_revision();
+    ed.set_font_size(24.0);
+    assert_ne!(ed.document_revision(), before_format);
+    ed.move_to_document_end(false);
+    ed.insert_link("https://example.com", "Ссылка");
+    let before_color = ed.document_revision();
+    ed.color_last_link(6, "#123456");
+    assert_ne!(ed.document_revision(), before_color);
+    assert_eq!(ed.document_instance(), instance);
+    let replacement = Editor::new(ed.document().clone());
+    assert_ne!(ed.document_revision(), replacement.document_revision());
+    assert_ne!(instance, replacement.document_instance());
+}

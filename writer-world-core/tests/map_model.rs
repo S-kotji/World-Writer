@@ -230,7 +230,41 @@ fn undo_last_drawing_removes_only_the_most_recent_stroke() {
     assert!(map.remove_last_drawing());
     assert_eq!(map.drawings.len(), 1);
     assert_eq!(drawing_points(&map.drawings[0]), vec![(1.0, 2.0)]);
+    // Точка — тоже штрих. Следующая отмена удаляет её, затем отменять больше нечего.
+    assert!(map.remove_last_drawing());
+    assert!(map.drawings.is_empty());
     assert!(!map.remove_last_drawing());
+    assert!(!map.remove_last_drawing());
+}
+
+#[test]
+fn undo_saved_strokes_preserves_older_stroke_metadata_and_other_map_content() {
+    use writer_world_core::storage::ProjectDatabase;
+    let dir = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(dir.path().join("map.nw")).unwrap();
+    let mut map = MapData::default();
+    map.set_background_asset("assets/world.jpg");
+    let a = map.add_marker("Город", "location", 20.0, 30.0);
+    let b = map.add_marker("Лес", "location", 50.0, 60.0);
+    map.add_connection_with_metadata(&a, &b, "Дорога", "#abcdef", Some(42)).unwrap();
+    map.drawings.push(json!({"points": [[1.0, 2.0]], "color": "#123456", "width": 8.5, "custom": "legacy"}));
+    map.add_drawing(&[(3.0, 4.0), (5.0, 6.0)]);
+    map.add_drawing(&[(7.0, 8.0)]);
+    map.save(&db).unwrap();
+
+    let mut expected = map.clone();
+    let mut map = MapData::load(&db).unwrap();
+    // Each undo preserves every earlier stroke byte-for-byte, including additional metadata.
+    for _ in 0..3 {
+        expected.drawings.pop();
+        assert!(map.remove_last_drawing());
+        assert_eq!(map, expected);
+        map.save(&db).unwrap();
+        map = MapData::load(&db).unwrap();
+        assert_eq!(map, expected);
+    }
+    assert!(!map.remove_last_drawing());
+    assert_eq!(map, expected);
 }
 
 #[test]
@@ -254,4 +288,113 @@ fn custom_drawing_style_survives_map_workspace_round_trip() {
     let serialized = map.to_value();
     assert_eq!(serialized["drawings"][0]["color"], "#abcdef");
     assert_eq!(serialized["drawings"][0]["width"], 6.25);
+}
+
+#[test]
+fn map_save_rejects_ignored_and_rewritten_rows_atomically() {
+    use writer_world_core::storage::ProjectDatabase;
+    let temp = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(temp.path().join("checked-map.nw")).unwrap();
+    let mut other = MapData::default();
+    other.add_drawing(&[(9.0, 10.0)]);
+    other.save(&db).unwrap();
+    db.set_active_map(":2");
+    let mut original = MapData::default();
+    original.add_drawing(&[(1.0, 2.0)]);
+    original.save(&db).unwrap();
+    let mut changed = original.clone();
+    changed.add_drawing(&[(3.0, 4.0)]);
+    for sql in [
+        "CREATE TRIGGER reject_map BEFORE UPDATE ON project_meta WHEN NEW.key='map_workspace:2' BEGIN SELECT RAISE(ABORT,'test failure'); END;",
+        "CREATE TRIGGER reject_map BEFORE UPDATE ON project_meta WHEN NEW.key='map_workspace:2' BEGIN SELECT RAISE(IGNORE); END;",
+        "CREATE TRIGGER reject_map AFTER UPDATE ON project_meta WHEN NEW.key='map_workspace:2' BEGIN UPDATE project_meta SET value='{}' WHERE key=NEW.key; END;",
+        "CREATE TRIGGER reject_map AFTER UPDATE ON project_meta WHEN NEW.key='map_workspace:2' BEGIN UPDATE project_meta SET value='{}' WHERE key='map_workspace'; END;",
+    ] {
+        db.connection().execute_batch(sql).unwrap();
+        assert!(changed.save(&db).is_err());
+        assert_eq!(MapData::load(&db).unwrap(), original);
+        db.set_active_map("");
+        assert_eq!(MapData::load(&db).unwrap(), other);
+        db.set_active_map(":2");
+        db.connection().execute_batch("DROP TRIGGER reject_map").unwrap();
+    }
+    db.set_active_map(":3");
+    db.connection().execute_batch("CREATE TRIGGER reject_map BEFORE INSERT ON project_meta WHEN NEW.key='map_workspace:3' BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(changed.save(&db).is_err());
+    assert!(db.get_project_setting("map_workspace:3").unwrap().is_none());
+    db.connection().execute_batch("DROP TRIGGER reject_map").unwrap();
+    db.set_active_map(":2");
+    changed.save(&db).unwrap();
+    assert_eq!(MapData::load(&db).unwrap(), changed);
+    db.set_active_map("");
+    assert_eq!(MapData::load(&db).unwrap(), other);
+}
+
+#[test]
+fn editor_map_save_requires_exact_file_workspace_binding() {
+    use writer_world_core::{storage::ProjectDatabase, models::{PageKind, PagePatch}};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("bound-map.nw");
+    let db = ProjectDatabase::open(&path).unwrap();
+    let file = db.create_page("Карта", PageKind::Page, None).unwrap();
+    let suffix = format!(":{file}");
+    db.update_page(file, &PagePatch { content: Some(format!("ww:map:{suffix}")), ..Default::default() }).unwrap();
+    let mut other = MapData::default();
+    other.add_drawing(&[(99.0, 100.0)]);
+    other.save(&db).unwrap();
+    db.set_active_map(&suffix);
+    let mut original = MapData::default();
+    original.add_drawing(&[(1.0, 2.0)]);
+    original.save_for_file(&db, file).unwrap();
+    let mut changed = original.clone();
+    changed.add_drawing(&[(3.0, 4.0)]);
+    let external = ProjectDatabase::open(&path).unwrap();
+    external.update_page(file, &PagePatch { content: Some("ww:map:".into()), ..Default::default() }).unwrap();
+    assert!(changed.save_for_file(&db, file).is_err());
+    assert_eq!(MapData::load(&db).unwrap(), original);
+    external.update_page(file, &PagePatch { content: Some(format!("ww:map:{suffix}")), node_type: Some(PageKind::Folder), ..Default::default() }).unwrap();
+    assert!(changed.save_for_file(&db, file).is_err());
+    external.update_page(file, &PagePatch { node_type: Some(PageKind::Page), ..Default::default() }).unwrap();
+    changed.save_for_file(&db, file).unwrap();
+    assert_eq!(MapData::load(&db).unwrap(), changed);
+    external.delete_page(file).unwrap();
+    assert!(original.save_for_file(&db, file).is_err());
+    assert_eq!(MapData::load(&db).unwrap(), changed);
+    external.set_active_map("");
+    assert_eq!(MapData::load(&external).unwrap(), other);
+}
+
+#[test]
+fn verified_workspace_merge_sees_legacy_json_inside_transaction() {
+    use writer_world_core::{storage::ProjectDatabase, models::{PageKind, PagePatch}};
+    let temp = tempfile::tempdir().unwrap();
+    let db = ProjectDatabase::open(temp.path().join("legacy-merge.nw")).unwrap();
+    let file = db.create_page("Карта", PageKind::Page, None).unwrap();
+    let suffix = format!(":{file}");
+    db.update_page(file, &PagePatch { content: Some(format!("ww:map:{suffix}")), ..Default::default() }).unwrap();
+    db.set_active_map(&suffix);
+    let key = format!("map_workspace{suffix}");
+    let mut original = MapData::default();
+    let id = original.add_marker("Метка", "location", 1.0, 2.0);
+    let mut raw = original.to_value();
+    raw["legacy"] = json!({"unknown": [1,2,3]});
+    raw["markers"][0]["extension"] = json!("preserve marker field");
+    db.set_project_setting(&key, &raw).unwrap();
+    let mut changed = MapData::load(&db).unwrap();
+    changed.rename_marker(&id, "Новое имя");
+    let merge = |mut value: serde_json::Value, previous: Option<&serde_json::Value>| {
+        let old = previous.expect("existing raw record");
+        value["legacy"] = old["legacy"].clone();
+        value["markers"][0]["extension"] = old["markers"][0]["extension"].clone();
+        Ok(value)
+    };
+    db.connection().execute_batch(&format!("CREATE TRIGGER reject_merged BEFORE UPDATE ON project_meta WHEN NEW.key='{key}' BEGIN SELECT RAISE(IGNORE); END;")).unwrap();
+    assert!(db.write_map_workspace_verified(Some(file), changed.to_value(), merge).is_err());
+    assert_eq!(db.get_project_setting(&key).unwrap(), Some(raw.clone()));
+    db.connection().execute_batch("DROP TRIGGER reject_merged;").unwrap();
+    db.write_map_workspace_verified(Some(file), changed.to_value(), merge).unwrap();
+    let saved = db.get_project_setting(&key).unwrap().unwrap();
+    assert_eq!(saved["legacy"], raw["legacy"]);
+    assert_eq!(saved["markers"][0]["extension"], raw["markers"][0]["extension"]);
+    assert_eq!(MapData::load(&db).unwrap(), changed);
 }

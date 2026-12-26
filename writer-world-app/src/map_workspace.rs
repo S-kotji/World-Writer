@@ -142,6 +142,7 @@ pub(super) enum MapRemoval {
     Route(String),
     Background,
     Drawings,
+    PendingStroke,
 }
 
 /// Preserve extension keys on the saved map and its markers (routes/brush strokes stay raw JSON).
@@ -317,8 +318,8 @@ impl App {
         if title != old_title {
             self.map.rename_marker(&id, title);
             let earlier_save_error = self.map_studio.save_error.clone();
-            self.save_map();
-            if let Some(error) = self.map_studio.save_error.take() {
+            if !self.save_map() {
+                let error = self.map_studio.save_error.take().unwrap_or_else(|| self.status.clone());
                 if let Some(marker) = self.map.markers.iter_mut().find(|marker| marker.id == id) {
                     marker.title = old_title;
                 }
@@ -339,8 +340,8 @@ impl App {
         self.map_link_mode = false;
         self.map_link_from = None;
         self.map_drawing_mode = false;
-        self.map_drawing_points.clear();
-        self.map_drag = None;
+        if self.pending_map_stroke.is_none() { self.map_drawing_points.clear(); }
+        self.cancel_map_drag();
         self.map_studio.confirm = None;
     }
 
@@ -366,10 +367,13 @@ impl App {
             self.status = "Это начало маршрута. Выберите другое место.".into();
             return;
         }
+        if !self.map_mutation_allowed() { return; }
+        let before = self.map.connections.len();
         if let Some(route) = self.map.add_connection(&from, &id, "") {
-            self.map_context_select_connection(route);
-            self.map_studio.folded = false;
-            self.save_map();
+            if self.save_map() {
+                self.map_context_select_connection(route);
+                self.map_studio.folded = false;
+            } else { self.map.connections.truncate(before); }
         }
     }
 
@@ -393,30 +397,42 @@ impl App {
     }
 
     pub(super) fn propose_map_removal(&mut self, removal: MapRemoval) {
+        if matches!(removal, MapRemoval::PendingStroke) && self.pending_map_stroke.is_none() { return; }
+        if self.pending_map_stroke.is_some() && !matches!(removal, MapRemoval::PendingStroke) {
+            self.status = "Сначала сохраните или отмените несохранённый штрих".into();
+            return;
+        }
         self.cancel_map_tool();
         self.ctx = None;
         self.map_studio.confirm = Some(removal);
     }
 
     pub(super) fn apply_map_removal(&mut self) {
-        match self.map_studio.confirm.take() {
-            Some(MapRemoval::Markers(ids)) => {
-                self.map_selected = None;
-                self.map_multi = ids.into_iter().collect();
-                self.delete_map_selection();
+        let Some(removal) = self.map_studio.confirm.take() else { return; };
+        let success = match &removal {
+            MapRemoval::Markers(ids) => self.delete_map_ids(ids.iter().cloned().collect()),
+            MapRemoval::Route(id) => self.delete_map_connection_id(id),
+            MapRemoval::Background => self.clear_map_background(),
+            MapRemoval::Drawings => {
+                if !self.map_mutation_allowed() { false }
+                else {
+                    let drawings = std::mem::take(&mut self.map.drawings);
+                    if self.save_map() {
+                        self.map_drawing_points.clear();
+                        self.status = "Штрихи удалены".into();
+                        true
+                    } else { self.map.drawings = drawings; false }
+                }
             }
-            Some(MapRemoval::Route(id)) => {
-                self.map_context_select_connection(id);
-                self.delete_selected_map_connection();
-            }
-            Some(MapRemoval::Background) => self.clear_map_background(),
-            Some(MapRemoval::Drawings) => {
-                self.map.clear_drawings();
+            MapRemoval::PendingStroke => {
+                self.pending_map_stroke = None;
                 self.map_drawing_points.clear();
-                self.save_map();
+                self.map_studio.save_error = None;
+                self.status = "Несохранённый штрих отменён".into();
+                true
             }
-            None => (),
-        }
+        };
+        if !success { self.map_studio.confirm = Some(removal); }
     }
 
     pub(super) fn map_tools(&self) -> Element<'_, Message> {
@@ -451,6 +467,7 @@ impl App {
                 MapRemoval::Route(_) => "Удалить выбранный маршрут?".into(),
                 MapRemoval::Background => "Убрать фон с карты?".into(),
                 MapRemoval::Drawings => format!("Удалить все штрихи ({})?", self.map.drawings.len()),
+                MapRemoval::PendingStroke => "Отменить несохранённый штрих?".into(),
             };
             info = info.push(text(question).size(FONT_UI)).push(map_button("Удалить", Message::MapRemovalConfirm))
                 .push(map_button("Отмена", Message::Tool(Tool::MapSelect)));
@@ -462,8 +479,12 @@ impl App {
         if let Some(error) = &self.map_studio.rename_error {
             bar = bar.push(row![hint(error), map_button("Повторить", Message::MapTrySave)].spacing(6));
         }
-        if let Some(error) = &self.map_studio.save_error {
-            bar = bar.push(row![hint(format!("Карта не сохранена: {error}")), map_button("Повторить", Message::MapTrySave)].spacing(6));
+        if self.pending_map_stroke.is_some() {
+            let error = self.map_studio.save_error.as_deref().unwrap_or("Исходная карта недоступна");
+            bar = bar.push(row![hint(format!("Штрих не сохранён: {error}")),
+                map_button("Повторить", Message::MapTrySave), map_button("Отменить штрих", Message::MapDiscardStroke)].spacing(6));
+        } else if let Some(error) = &self.map_studio.save_error {
+            bar = bar.push(hint(format!("Изменение не сохранено: {error}. Повторите действие.")));
         }
         bar.into()
     }
@@ -647,8 +668,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = ProjectDatabase::open(dir.path().join("Атлас.nw")).unwrap();
         let id = db.create_page("Текст",PageKind::Page,None).unwrap();
-        let (mut app,_) = App::new(); app.project=Some(OpenProject{db, page_id:id});
-        app.map_view=true;
+        let path = db.path().to_path_buf();
+        drop(db);
+        let (mut app,_) = App::new();
+        app.open_path(path);
+        assert_eq!(app.project.as_ref().unwrap().page_id,id);
+        app.show_tab(TabKind::Map);
         (dir,app)
     }
 
@@ -754,7 +779,7 @@ mod tests {
         }],"connections":[],"drawings":[{"points":[[12.,10.]],"color":"#010203"}],"background_asset":"фон.png"});
         let key = format!("{}{}",writer_world_core::map_model::SETTING_KEY,db.map_suffix());
         db.set_project_setting(&key,&old).unwrap();
-        app.map=MapData::load(db).unwrap();
+        app.load_map();
         app.apply_tool(Tool::AddMarker);
         assert!(app.map_studio.placing); assert_eq!(app.map.markers.len(),1);
         let _=app.update(Message::MapAddMarkerAt{x:90.,y:100.});

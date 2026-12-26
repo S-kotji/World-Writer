@@ -337,7 +337,7 @@ impl App {
                 .padding(12).center_x(Length::Fill).center_y(Length::Fill))
                 .on_right_press(Message::CtxOpen(CtxMenu::BoardEmpty)).into();
         }
-        let graph = crate::clipped_canvas::ordered_clipped_canvas(GraphCanvas {
+        let graph = crate::clipped_canvas::ordered_clipped_canvas_with_viewport(GraphCanvas {
             viewport: &self.board_viewport,
             cards:&self.graph_cards, edges:&self.graph_edges, selected:self.selected, zoom:self.board_zoom,offset:self.graph_offset,
             pan_active:self.graph_pan_last.is_some(),drag_active:self.drag.is_some() || self.port_from.is_some() || self.board_band.is_some(), image_handles:&self.graph_image_handles,
@@ -347,7 +347,7 @@ impl App {
             choice_label:self.choice_cable_label.as_deref(),
             pending_target_anchor:self.board_cable_menu.map(|m|m.target_anchor), link_mode:self.link_mode,
             selected_edge:self.selected_edge, multi:&self.board_multi, band:self.board_band,
-        });
+        }, GraphCanvas::draw_clipped);
         let graph=if let Some(menu)=self.board_cable_menu { self.board_cable_popup(graph,menu) } else { graph };
         column![graph,hline(),self.board_context_actions()].height(Length::Fill).into()
     }

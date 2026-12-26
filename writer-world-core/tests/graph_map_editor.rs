@@ -4,7 +4,7 @@ use writer_world_core::{
     document::Document,
     editor::{Editor, Position},
     models::{BoardCard, BoardConnection, ConnectionSpec},
-    story_graph::{validate_story_flow, Level},
+    story_graph::{calculate_flow_layout, validate_story_flow, FlowLayoutOptions, Level},
     story_play::{PlaySession, PlayStatus},
     ProjectDatabase,
 };
@@ -155,4 +155,40 @@ fn selection_reports_order_independently_of_drag_direction() {
         assert_eq!(editor.selection_range(), Some((start, end)));
         assert_eq!(editor.cursor(), focus);
     }
+}
+
+#[test]
+fn graph_preserves_unique_ids_and_distinct_parallel_edges() {
+    let (_dir, db, board) = project();
+    let a = db.create_board_card(board, "Сцена", "scene", 0.0, 0.0).unwrap();
+    let b = db.create_board_card(board, "Сцена", "scene", 500.0, 0.0).unwrap();
+    // Same visible title does not imply the same node. SQLite allocates and enforces IDs.
+    assert_ne!(a, b);
+    assert!(db.connection().execute(
+        "INSERT INTO board_cards(id, board_id) VALUES (?1, ?2)", rusqlite::params![a, board]
+    ).is_err());
+    let first = db.create_board_connection(board, a, b, &ConnectionSpec {
+        connection_type: "choice".into(), label: "Первый вариант".into(), ..Default::default()
+    }).unwrap();
+    // Distinct choice labels between the same endpoints are supported by the current board.
+    let second = db.create_board_connection(board, a, b, &ConnectionSpec {
+        connection_type: "choice".into(), label: "Второй вариант".into(),
+        source_anchor: "bottom".into(), target_anchor: "top".into(), ..Default::default()
+    }).unwrap();
+    assert_ne!(first, second);
+    assert!(db.connection().execute(
+        "INSERT INTO board_connections(id, board_id, source_card_id, target_card_id) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![first, board, a, b]
+    ).is_err());
+    let cards = db.list_board_cards(board).unwrap();
+    let edges = db.list_board_connections(board).unwrap();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(edges.len(), 2);
+    assert_eq!(edges[0].label, "Первый вариант");
+    assert_eq!(edges[1].label, "Второй вариант");
+    // A second path to the same target must not produce an extra placement or change depth.
+    let single = calculate_flow_layout(&cards, &edges[..1], FlowLayoutOptions::default());
+    let parallel = calculate_flow_layout(&cards, &edges, FlowLayoutOptions::default());
+    assert_eq!(single, parallel);
+    assert_eq!(parallel.len(), 2);
 }

@@ -4,6 +4,7 @@
 //! каждый символ Unicode, картинка и перенос строки занимают по одному.
 
 use crate::document::*;
+use std::sync::Arc;
 
 const MAX_HISTORY: usize = 200;
 const LINK_COLOR: &str = "#3975b7";
@@ -166,13 +167,140 @@ fn paragraph_chars(paragraph: &Paragraph) -> Vec<char> {
 
 // ---- Редактор -----------------------------------------------------------------------------
 
-#[derive(Clone)]
+// Compare snapshot values exactly, including floating-point bit patterns. Ordinary
+// PartialEq considers +0.0 and -0.0 equal and NaN unequal, which is not sufficient
+// for lossless history sharing. Exhaustive field patterns also make adding a new
+// model field a compile-time reminder to update this comparison.
+fn same_history_float(a: Option<f32>, b: Option<f32>) -> bool {
+    a.map(f32::to_bits) == b.map(f32::to_bits)
+}
+
+fn same_history_char_style(a: &CharStyle, b: &CharStyle) -> bool {
+    let CharStyle { bold, italic, underline, color, font_family, font_size_pt, link } = a;
+    *bold == b.bold && *italic == b.italic && *underline == b.underline
+        && color == &b.color && font_family == &b.font_family && link == &b.link
+        && same_history_float(*font_size_pt, b.font_size_pt)
+}
+
+fn same_history_paragraph_style(a: &ParagraphStyle, b: &ParagraphStyle) -> bool {
+    let ParagraphStyle { align, margin_top, margin_bottom, margin_left, margin_right,
+        text_indent, background, page_break_before } = a;
+    *align == b.align && background == &b.background && *page_break_before == b.page_break_before
+        && same_history_float(*margin_top, b.margin_top)
+        && same_history_float(*margin_bottom, b.margin_bottom)
+        && same_history_float(*margin_left, b.margin_left)
+        && same_history_float(*margin_right, b.margin_right)
+        && same_history_float(*text_indent, b.text_indent)
+}
+
+fn same_history_inline(a: &Inline, b: &Inline) -> bool {
+    match (a, b) {
+        (Inline::Text { text: a, style: sa }, Inline::Text { text: b, style: sb }) =>
+            a == b && same_history_char_style(sa, sb),
+        (Inline::Image { src: a, width: wa, height: ha }, Inline::Image { src: b, width: wb, height: hb }) =>
+            a == b && same_history_float(*wa, *wb) && same_history_float(*ha, *hb),
+        (Inline::LineBreak, Inline::LineBreak) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn same_paragraph_bits(a: &Paragraph, b: &Paragraph) -> bool {
+    let Paragraph { style, heading, list, inlines } = a;
+    *heading == b.heading && *list == b.list
+        && same_history_paragraph_style(style, &b.style)
+        && inlines.len() == b.inlines.len()
+        && inlines.iter().zip(&b.inlines).all(|(a, b)| same_history_inline(a, b))
+}
+
+fn same_history_block(a: &Block, b: &Block) -> bool {
+    match (a, b) {
+        (Block::Paragraph(a), Block::Paragraph(b)) => same_paragraph_bits(a, b),
+        (Block::Table(a), Block::Table(b)) => {
+            let Table { attrs, rows } = a;
+            attrs == &b.attrs && rows.len() == b.rows.len()
+                && rows.iter().zip(&b.rows).all(|(a, b)| a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| {
+                        let Cell { attrs, header, blocks } = a;
+                        attrs == &b.attrs && *header == b.header && blocks.len() == b.blocks.len()
+                            && blocks.iter().zip(&b.blocks).all(|(a, b)| same_history_block(a, b))
+                    }))
+        }
+        (Block::PageBreak, Block::PageBreak) => true,
+        _ => false,
+    }
+}
+
 struct Snapshot {
-    doc: Document,
+    blocks: Vec<Arc<Block>>,
+    default_font_family: String,
+    default_font_size_pt: f32,
     cursor: Position,
     anchor: Option<Position>,
     cell: Option<CellPos>,
     affinity: CaretAffinity,
+}
+
+impl Snapshot {
+    /// Share only identical immutable blocks between nearby history states. The
+    /// active Document remains fully owned and uses the existing editing API.
+    /// Prefix/suffix alignment also covers insertion/removal of whole blocks;
+    /// equal same-index blocks in the changed middle can still be reused.
+    fn capture(doc: &Document, cursor: Position, anchor: Option<Position>, cell: Option<CellPos>,
+        affinity: CaretAffinity, nearby: Option<&Self>) -> Self {
+        let old = nearby.map_or(&[][..], |s| s.blocks.as_slice());
+        let new = &doc.blocks;
+        let common = old.len().min(new.len());
+        let prefix = (0..common).take_while(|&i| same_history_block(&new[i], &old[i])).count();
+        let suffix = (0..common - prefix).take_while(|&i|
+            same_history_block(&new[new.len() - 1 - i], &old[old.len() - 1 - i])).count();
+        let mut blocks = Vec::with_capacity(new.len());
+        for (i, block) in new.iter().enumerate() {
+            let shared = if i < prefix {
+                Some(&old[i])
+            } else if i >= new.len() - suffix {
+                Some(&old[old.len() - (new.len() - i)])
+            } else {
+                old.get(i).filter(|previous| same_history_block(block, previous))
+            };
+            blocks.push(shared.map_or_else(|| Arc::new(block.clone()), Arc::clone));
+        }
+        Self {
+            blocks,
+            default_font_family: doc.default_font_family.clone(),
+            default_font_size_pt: doc.default_font_size_pt,
+            cursor,
+            anchor,
+            cell,
+            affinity,
+        }
+    }
+
+    fn into_document(self) -> Document {
+        Document {
+            blocks: self.blocks.into_iter().map(|block|
+                Arc::try_unwrap(block).unwrap_or_else(|shared| (*shared).clone())).collect(),
+            default_font_family: self.default_font_family,
+            default_font_size_pt: self.default_font_size_pt,
+        }
+    }
+
+    /// The current snapshot was captured from the active document immediately
+    /// before restoring. If an Arc is shared at the same index, that active block
+    /// is already an exact copy of the destination; keep its owned allocation.
+    /// On structural length changes use the ordinary owned reconstruction.
+    fn restore_into(self, doc: &mut Document, current: &Self) {
+        if self.blocks.len() != doc.blocks.len() || current.blocks.len() != doc.blocks.len() {
+            *doc = self.into_document();
+            return;
+        }
+        for ((active, target), known) in doc.blocks.iter_mut().zip(self.blocks).zip(&current.blocks) {
+            if !Arc::ptr_eq(&target, known) {
+                *active = Arc::try_unwrap(target).unwrap_or_else(|shared| (*shared).clone());
+            }
+        }
+        doc.default_font_family = self.default_font_family;
+        doc.default_font_size_pt = self.default_font_size_pt;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,10 +319,19 @@ pub struct CellPos {
     pub offset: usize,
 }
 
+// Tokens are unique across Editor instances as well as edits, so opening another page invalidates cached geometry.
+static NEXT_DOCUMENT_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_document_revision() -> u64 {
+    NEXT_DOCUMENT_REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub struct Editor {
     /// Если не `None`, ввод и стрелки относятся к ячейке, а не к абзацу документа.
     cell: Option<CellPos>,
     doc: Document,
+    document_instance: u64,
+    document_revision: u64,
     cursor: Position,
     anchor: Option<Position>,
     affinity: CaretAffinity,
@@ -210,8 +347,11 @@ impl Editor {
             doc.blocks.push(Block::Paragraph(Paragraph::with_defaults()));
         }
         let first = doc.blocks.iter().position(|b| matches!(b, Block::Paragraph(_))).unwrap_or(0);
+        let document_instance = next_document_revision();
         Editor {
             doc,
+            document_instance,
+            document_revision: document_instance,
             cursor: Position { block: first, offset: 0 },
             anchor: None,
             affinity: CaretAffinity::default(),
@@ -225,6 +365,17 @@ impl Editor {
 
     pub fn document(&self) -> &Document {
         &self.doc
+    }
+
+    /// Cheap, process-local cache key for document content. May change on conservative no-op edits,
+    /// but never for caret/selection-only changes or pending character style without selected text.
+    pub fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
+
+    /// Stable process-local identity of this loaded editor, unchanged by edits/undo/redo.
+    pub fn document_instance(&self) -> u64 {
+        self.document_instance
     }
 
     pub fn into_document(self) -> Document {
@@ -330,20 +481,16 @@ impl Editor {
         style
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            doc: self.doc.clone(),
-            cursor: self.cursor,
-            anchor: self.anchor,
-            cell: self.cell,
-            affinity: self.affinity,
-        }
+    fn snapshot(&self, nearby: Option<&Snapshot>) -> Snapshot {
+        Snapshot::capture(&self.doc, self.cursor, self.anchor, self.cell, self.affinity, nearby)
     }
 
     fn begin_edit(&mut self, kind: EditKind) {
+        self.document_revision = next_document_revision();
         let coalesce = kind != EditKind::Other && self.last_kind == Some(kind);
         if !coalesce {
-            self.undo.push(self.snapshot());
+            let snapshot = self.snapshot(self.undo.last());
+            self.undo.push(snapshot);
             if self.undo.len() > MAX_HISTORY {
                 self.undo.remove(0);
             }
@@ -353,12 +500,13 @@ impl Editor {
         self.affinity = CaretAffinity::default();
     }
 
-    fn restore(&mut self, snapshot: Snapshot) {
-        self.doc = snapshot.doc;
+    fn restore(&mut self, snapshot: Snapshot, current: &Snapshot) {
+        self.document_revision = next_document_revision();
         self.cursor = snapshot.cursor;
         self.anchor = snapshot.anchor;
         self.cell = snapshot.cell;
         self.affinity = snapshot.affinity;
+        snapshot.restore_into(&mut self.doc, current);
         self.typing_style = None;
         self.last_kind = None;
     }
@@ -367,9 +515,9 @@ impl Editor {
         let Some(snapshot) = self.undo.pop() else {
             return false;
         };
-        let current = self.snapshot();
+        let current = self.snapshot(Some(&snapshot));
+        self.restore(snapshot, &current);
         self.redo.push(current);
-        self.restore(snapshot);
         true
     }
 
@@ -377,9 +525,9 @@ impl Editor {
         let Some(snapshot) = self.redo.pop() else {
             return false;
         };
-        let current = self.snapshot();
+        let current = self.snapshot(Some(&snapshot));
+        self.restore(snapshot, &current);
         self.undo.push(current);
-        self.restore(snapshot);
         true
     }
 
@@ -937,6 +1085,8 @@ impl Editor {
 
     /// Перекрашивает только что вставленную ссылку длиной `length` перед курсором.
     pub fn color_last_link(&mut self, length: usize, color: &str) {
+        // Part of the preceding link insertion's undo step, not a separate edit.
+        self.document_revision = next_document_revision();
         let c = self.cursor;
         if let Some(p) = self.paragraph_mut(c.block) {
             apply_style_range(p, c.offset.saturating_sub(length), c.offset, &|s: &mut CharStyle| s.color = Some(color.to_string()));
@@ -1591,4 +1741,206 @@ impl Editor {
         }
         None
     }
+}
+
+#[cfg(test)]
+mod history_sharing_tests {
+    use super::*;
+
+    /// Independent reference: the previous history retained a complete owned
+    /// clone alongside cursor/anchor, with no equality-based sharing.
+    #[derive(Clone)]
+    struct FullClone {
+        doc: Document,
+        cursor: Position,
+        anchor: Option<Position>,
+        cell: Option<CellPos>,
+        affinity: CaretAffinity,
+    }
+
+    impl FullClone {
+        fn capture(editor: &Editor) -> Self {
+            Self { doc: editor.doc.clone(), cursor: editor.cursor, anchor: editor.anchor,
+                cell: editor.cell, affinity: editor.affinity }
+        }
+
+        fn check(&self, editor: &Editor) {
+            assert_eq!(editor.doc, self.doc);
+            assert_eq!(editor.doc.to_html(), self.doc.to_html());
+            assert_eq!(editor.cursor, self.cursor);
+            assert_eq!(editor.anchor, self.anchor);
+            assert_eq!(editor.cell, self.cell);
+            assert_eq!(editor.affinity, self.affinity);
+        }
+    }
+
+    fn group(editor: &mut Editor, reference: &mut Vec<FullClone>, action: impl FnOnce(&mut Editor)) {
+        let old_depth = editor.undo.len();
+        reference.push(FullClone::capture(editor));
+        if reference.len() > MAX_HISTORY { reference.remove(0); }
+        action(editor);
+        assert_eq!(editor.undo.len(), (old_depth + 1).min(MAX_HISTORY));
+    }
+
+    fn round_trip(editor: &mut Editor, reference: &[FullClone], end: &FullClone) {
+        for expected in reference.iter().rev() {
+            assert!(editor.undo());
+            expected.check(editor);
+        }
+        assert!(!editor.undo());
+        for expected in reference.iter().skip(1).chain(std::iter::once(end)) {
+            assert!(editor.redo());
+            expected.check(editor);
+        }
+        assert!(!editor.redo());
+    }
+
+    #[test]
+    fn exact_full_clone_reference_200_groups_coalescing_and_redo_divergence() {
+        let doc = Document::from_html("<h1>Глава</h1><p>Одинаковый</p><p>Одинаковый</p><p>Конец</p>");
+        let mut editor = Editor::new(doc.clone());
+        let mut reference = Vec::new();
+        // One continuous typing group, not 100 separate undo entries.
+        editor.set_cursor(Position { block: 1, offset: 0 }, false);
+        group(&mut editor, &mut reference, |e| {
+            for _ in 0..100 { e.insert_text("Ё"); }
+        });
+        assert_eq!(editor.undo.len(), 1);
+        for i in 0..220 {
+            let block = i % editor.doc.blocks.len();
+            editor.set_cursor(Position { block, offset: i % 3 }, false);
+            if i % 4 == 0 { editor.set_cursor(Position { block, offset: i % 3 + 1 }, true); }
+            group(&mut editor, &mut reference, |e| e.insert_text("Я"));
+        }
+        assert_eq!(reference.len(), MAX_HISTORY);
+        assert_eq!(editor.undo.len(), MAX_HISTORY);
+        let final_state = FullClone::capture(&editor);
+        round_trip(&mut editor, &reference, &final_state);
+        assert!(editor.undo());
+        assert!(editor.undo());
+        let branch = FullClone::capture(&editor);
+        editor.insert_text("Новая ветка");
+        assert!(!editor.can_redo());
+        assert!(editor.undo());
+        branch.check(&editor);
+        assert!(editor.redo());
+        assert!(editor.doc.plain_text().contains("Новая ветка"));
+    }
+
+    #[test]
+    fn mixed_structural_and_rich_content_matches_full_clone_reference() {
+        let mut editor = Editor::new(Document::from_html(
+            "<h1>Глава</h1><p>Повтор</p><p>Повтор</p><p>Начало <a href='writerworld-page://2'>ссылка</a></p><p>Финал</p>"));
+        let mut reference = Vec::new();
+        editor.set_cursor(Position { block: 1, offset: 2 }, false);
+        group(&mut editor, &mut reference, |e| e.insert_text("разрыв\nНовая строка"));
+        editor.set_cursor(Position { block: 2, offset: 0 }, false);
+        group(&mut editor, &mut reference, |e| e.delete_backward());
+        editor.set_cursor(Position { block: 1, offset: 0 }, false);
+        editor.set_cursor(Position { block: 2, offset: 3 }, true);
+        group(&mut editor, &mut reference, |e| e.toggle_bold());
+        group(&mut editor, &mut reference, |e| e.set_color(Some("#aabbcc")));
+        group(&mut editor, &mut reference, |e| e.set_alignment(Align::Center));
+        group(&mut editor, &mut reference, |e| e.set_list(Some(ListKind::Decimal)));
+        editor.move_to_document_end(false);
+        group(&mut editor, &mut reference, |e| e.insert_image("assets/pic.png", Some(42.0), Some(80.0)));
+        group(&mut editor, &mut reference, |e| e.insert_link("writerworld-world://4", "Объект"));
+        group(&mut editor, &mut reference, |e| e.insert_page_break());
+        group(&mut editor, &mut reference, |e| e.insert_table(2, 2));
+        let table = editor.doc.blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
+        editor.enter_cell(CellPos { block: table, row: 0, col: 0, offset: 0 });
+        group(&mut editor, &mut reference, |e| e.insert_text("Ячейка"));
+        group(&mut editor, &mut reference, |e| assert!(e.table_add_row()));
+        group(&mut editor, &mut reference, |e| assert!(e.table_add_column()));
+        group(&mut editor, &mut reference, |e| assert!(e.table_remove_column()));
+        editor.exit_cell();
+        editor.move_to_document_start(false);
+        editor.move_to_document_end(true);
+        group(&mut editor, &mut reference, |e| assert!(e.delete_selection()));
+        let final_state = FullClone::capture(&editor);
+        round_trip(&mut editor, &reference, &final_state);
+    }
+
+    #[test]
+    fn shared_prefix_suffix_and_middle_preserve_repeated_blocks_and_all_float_bits() {
+        let mut doc = Document::from_html("<p>А</p><p>Повтор</p><p>Повтор</p><p>Б</p><p>В</p>");
+        let first = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, None);
+        doc.blocks.insert(2, Block::PageBreak);
+        let inserted = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, Some(&first));
+        assert!(Arc::ptr_eq(&inserted.blocks[0], &first.blocks[0]));
+        assert!(Arc::ptr_eq(&inserted.blocks[3], &first.blocks[2]));
+        assert!(Arc::ptr_eq(&inserted.blocks[5], &first.blocks[4]));
+        doc.blocks.remove(2);
+        let removed = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, Some(&inserted));
+        assert!(Arc::ptr_eq(&removed.blocks[4], &inserted.blocks[5]));
+        // Changed blocks on both sides do not prevent same-index middle reuse.
+        doc.blocks[0] = Block::PageBreak;
+        doc.blocks[4] = Block::PageBreak;
+        let middle = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, Some(&removed));
+        assert!(Arc::ptr_eq(&middle.blocks[2], &removed.blocks[2]));
+        assert_eq!(middle.into_document(), doc);
+
+        let mut doc = Document::empty();
+        let Block::Paragraph(p) = &mut doc.blocks[0] else { panic!() };
+        p.style.margin_top = Some(0.0);
+        p.inlines.push(Inline::Text { text: "Текст".into(), style: CharStyle { font_size_pt: Some(f32::from_bits(0x7fc0_0001)), ..Default::default() } });
+        p.inlines.push(Inline::Image { src: "pic".into(), width: Some(0.0), height: Some(f32::from_bits(0x7fc0_0002)) });
+        doc.default_font_size_pt = -0.0;
+        let first = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, None);
+        let same = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, Some(&first));
+        assert!(Arc::ptr_eq(&same.blocks[0], &first.blocks[0]));
+        let Block::Paragraph(p) = &mut doc.blocks[0] else { panic!() };
+        p.style.margin_top = Some(-0.0);
+        let Inline::Text { style, .. } = &mut p.inlines[0] else { panic!() };
+        style.font_size_pt = Some(f32::from_bits(0x7fc0_0003));
+        let Inline::Image { width, height, .. } = &mut p.inlines[1] else { panic!() };
+        *width = Some(-0.0);
+        *height = Some(f32::from_bits(0x7fc0_0004));
+        let changed = Snapshot::capture(&doc, Position::default(), None, None, CaretAffinity::Downstream, Some(&same));
+        assert!(!Arc::ptr_eq(&changed.blocks[0], &same.blocks[0]));
+        let restored = changed.into_document();
+        assert_eq!(restored.default_font_size_pt.to_bits(), (-0.0f32).to_bits());
+        let Block::Paragraph(p) = &restored.blocks[0] else { panic!() };
+        assert_eq!(p.style.margin_top.unwrap().to_bits(), (-0.0f32).to_bits());
+        let Inline::Text { style, .. } = &p.inlines[0] else { panic!() };
+        assert_eq!(style.font_size_pt.unwrap().to_bits(), 0x7fc0_0003);
+        let Inline::Image { width, height, .. } = &p.inlines[1] else { panic!() };
+        assert_eq!(width.unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(height.unwrap().to_bits(), 0x7fc0_0004);
+        let original = first.into_document();
+        let Block::Paragraph(p) = &original.blocks[0] else { panic!() };
+        assert_eq!(p.style.margin_top.unwrap().to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn shared_history_restores_visual_wrap_affinity_and_table_cell() {
+        let mut editor = Editor::new(Document::from_html("<p>Длинный текст</p><table><tr><td>Ячейка</td></tr></table>"));
+        let upstream = VisualCaret { position: Position { block: 0, offset: 4 }, affinity: CaretAffinity::Upstream };
+        editor.set_visual_cursor(upstream, false);
+        let before = FullClone::capture(&editor);
+        let revision = editor.document_revision();
+        editor.insert_text("Ё");
+        let typed = FullClone::capture(&editor);
+        assert_ne!(editor.document_revision(), revision);
+        assert!(editor.undo());
+        before.check(&editor);
+        assert_eq!(editor.visual_cursor(), upstream);
+        assert!(editor.redo());
+        typed.check(&editor);
+        let table = editor.doc.blocks.iter().position(|b| matches!(b, Block::Table(_))).unwrap();
+        let visual_cell = VisualCaret { position: CellPos { block: table, row: 0, col: 0, offset: 2 },
+            affinity: CaretAffinity::Upstream };
+        let revision = editor.document_revision();
+        editor.enter_visual_cell(visual_cell);
+        assert_eq!(editor.document_revision(), revision);
+        let before = FullClone::capture(&editor);
+        editor.insert_text("Ж");
+        let after = FullClone::capture(&editor);
+        assert!(editor.undo());
+        before.check(&editor);
+        assert_eq!(editor.visual_cell(), Some(visual_cell));
+        assert!(editor.redo());
+        after.check(&editor);
+    }
+
 }

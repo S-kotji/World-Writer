@@ -109,7 +109,7 @@ fn paragraph_margins_collapse_to_the_larger_one() {
 }
 
 #[test]
-fn alignment_indent_and_list_gutter_move_the_text() {
+fn alignment_and_list_gutter_move_text_but_legacy_first_line_indent_does_not() {
     let mut doc = Document::from_html("<p>abcd</p><p>abcd</p><ul><li>abcd</li></ul>");
     if let Block::Paragraph(p) = &mut doc.blocks[0] {
         p.style.align = Some(Align::Right);
@@ -119,10 +119,42 @@ fn alignment_indent_and_list_gutter_move_the_text() {
     }
     let l = layout(&doc);
     assert!(close(lines_of(&l, 0, 0)[0].x, 96.0 + 602.0 - 32.0));
-    assert!(close(lines_of(&l, 0, 1)[0].x, 96.0 + 24.0));
+    // Красная строка отключена в отображении редактора, но исходное поле остаётся в документе.
+    assert!(close(lines_of(&l, 0, 1)[0].x, 96.0));
+    assert!(matches!(&doc.blocks[1], Block::Paragraph(p) if p.style.text_indent == Some(24.0)));
     let item = &lines_of(&l, 0, 2)[0];
     assert!(close(item.x, 96.0 + 24.0));
     assert_eq!(item.marker.as_deref(), Some("•"));
+}
+
+#[test]
+fn legacy_indent_zero_and_absent_indent_share_wrapping_caret_and_hit_testing() {
+    let words = vec!["слово"; 30].join(" ");
+    let doc = Document::from_html(&format!(
+        "<p style=\"text-indent:24px\">{words}</p><p style=\"text-indent:0px\">{words}</p><p>{words}</p><p style=\"margin-left:24px\">abcd</p>"
+    ));
+    let l = layout(&doc);
+    let m = FixedMeasurer::default();
+    let expected_ranges = vec![(0, 72), (72, 144), (144, 179)];
+    for index in 0..3 {
+        let lines = lines_of(&l, 0, index);
+        assert_eq!(lines.iter().map(|line| (line.start, line.end)).collect::<Vec<_>>(), expected_ranges);
+        for line in &lines {
+            assert!(close(line.x, 96.0));
+            // Canvas starts text at line.x. Caret and click positions must agree on every wrapped line.
+            let start = pos(index, line.start);
+            let caret = l.caret(&doc, &m, start).unwrap();
+            assert!(close(caret.x, line.x));
+            assert!(close(caret.y, line.y));
+            assert_eq!(l.position_at(&doc, &m, 0, caret.x + 1.0, caret.y + 1.0), Some(start));
+            let next = pos(index, line.start + 1);
+            let caret = l.caret(&doc, &m, next).unwrap();
+            assert!(close(caret.x, line.x + 8.0));
+            assert_eq!(l.position_at(&doc, &m, 0, caret.x, caret.y + 1.0), Some(next));
+        }
+    }
+    // Поля абзаца остаются рабочими и не являются красной строкой.
+    assert!(close(lines_of(&l, 0, 3)[0].x, 120.0));
 }
 
 #[test]

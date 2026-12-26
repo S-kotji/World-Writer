@@ -25,9 +25,22 @@ where
     P: Program<M, Theme, Renderer> + Copy + 'a,
     M: 'a,
 {
+    ordered_clipped_canvas_with_viewport(program, |program,state,renderer,theme,bounds,cursor,_|
+        program.draw(state,renderer,theme,bounds,cursor))
+}
+
+/// Only programs with explicit viewport-aware drawing opt into this; the
+/// ordinary Canvas event state, clipping and ordered paint layers stay intact.
+pub(super) fn ordered_clipped_canvas_with_viewport<'a, P, M, F>(program: P, draw: F) -> Element<'a, M>
+where
+    P: Program<M, Theme, Renderer> + Copy + 'a,
+    M: 'a,
+    F: Fn(&P, &P::State, &Renderer, &Theme, Rectangle, mouse::Cursor, Rectangle)
+        -> Vec<iced::widget::canvas::Geometry> + 'a,
+{
     let draw_layered: Box<LayeredDraw<'a>> = Box::new(move |tree, renderer, theme, bounds, cursor, clip| {
         let state = tree.state.downcast_ref::<P::State>();
-        for geometry in program.draw(state, renderer, theme, bounds, cursor) {
+        for geometry in draw(&program,state,renderer,theme,bounds,cursor,clip) {
             renderer.with_layer(clip, |renderer| {
                 renderer.with_translation(Vector::new(bounds.x, bounds.y), |renderer| {
                     renderer.draw_geometry(geometry);

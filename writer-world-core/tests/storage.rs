@@ -510,12 +510,63 @@ fn renaming_custom_category_keeps_its_objects_and_identifier() {
     let (_dir, db) = setup();
     let category = db.create_category("Черновики").unwrap();
     let object = db.create_world_object(category, "Старая башня").unwrap();
+    db.update_world_object(object, &WorldObjectPatch {
+        description: Some("История башни".into()), ..Default::default()
+    }).unwrap();
+    let category_before = db.list_categories().unwrap().into_iter().find(|item| item.id == category).unwrap();
+    let objects_before = db.list_world_objects(category).unwrap();
+    let path = db.path().to_path_buf();
 
-    db.rename_category(category, "Локации").unwrap();
+    // «Локации» уже является встроенной категорией; для успешного переименования имя должно быть свободным.
+    db.rename_category(category, "  Архив локаций  ").unwrap();
+    db.rename_category(category, "Архив локаций").unwrap(); // собственное имя менять не запрещено
+    db.close().unwrap();
+    let db = ProjectDatabase::open(path).unwrap();
 
     let renamed = db.list_categories().unwrap().into_iter().find(|item| item.id == category).unwrap();
-    assert_eq!(renamed.name, "Локации");
-    assert_eq!(db.list_world_objects(category).unwrap()[0].id, object);
+    assert_eq!(renamed, Category { name: "Архив локаций".into(), ..category_before });
+    assert_eq!(db.list_world_objects(category).unwrap(), objects_before);
+    assert_eq!(db.get_world_object(object).unwrap().unwrap().category_id, category);
+}
+
+#[test]
+fn renaming_category_rejects_duplicate_builtin_and_custom_names_without_changing_records() {
+    let (_dir, db) = setup();
+    let builtin = db.list_categories().unwrap().into_iter().find(|item| item.name == "Локации").unwrap().id;
+    let source = db.create_category("Черновики").unwrap();
+    let custom = db.create_category("Архив").unwrap();
+    for (id, name) in [(builtin, "Город"), (source, "Старая башня"), (custom, "Документ")] {
+        db.create_world_object(id, name).unwrap();
+    }
+    let categories_before = db.list_categories().unwrap();
+    let objects_before: Vec<_> = [builtin, source, custom].into_iter()
+        .map(|id| db.list_world_objects(id).unwrap()).collect();
+
+    for name in ["  Локации  ", "Архив"] {
+        let error = db.rename_category(source, name).unwrap_err();
+        assert!(is_validation(&error), "{error}");
+        assert_eq!(error.to_string(), "Категория с таким названием уже существует");
+    }
+    let path = db.path().to_path_buf();
+    db.close().unwrap();
+    let db = ProjectDatabase::open(path).unwrap();
+    assert_eq!(db.list_categories().unwrap(), categories_before);
+    for (id, expected) in [builtin, source, custom].into_iter().zip(objects_before) {
+        assert_eq!(db.list_world_objects(id).unwrap(), expected);
+    }
+}
+
+#[test]
+fn creating_category_rejects_existing_builtin_and_custom_names_without_duplicates() {
+    let (_dir, db) = setup();
+    db.create_category("Архив").unwrap();
+    let categories_before = db.list_categories().unwrap();
+    for name in ["Локации", "  Архив  "] {
+        let error = db.create_category(name).unwrap_err();
+        assert!(is_validation(&error), "{error}");
+        assert_eq!(error.to_string(), "Категория с таким названием уже существует");
+    }
+    assert_eq!(db.list_categories().unwrap(), categories_before);
 }
 
 #[test]
@@ -549,4 +600,127 @@ fn renaming_category_rejects_blank_name() {
     assert!(is_validation(&db.rename_category(category, "   ").unwrap_err()));
     let unchanged = db.list_categories().unwrap().into_iter().find(|item| item.id == category).unwrap();
     assert_eq!(unchanged.name, "Заметки");
+}
+
+#[test]
+fn page_updates_require_an_affected_row_but_empty_and_other_patches_keep_existing_semantics() {
+    let (_dir, db) = setup();
+    let id = db.create_page("Текст", PageKind::Page, None).unwrap();
+    let patch = PagePatch { content: Some("<p>Текст</p>".into()), ..Default::default() };
+    db.update_page(id, &patch).unwrap();
+    db.update_page(id, &patch).unwrap(); // same values still match a row
+    db.connection().execute_batch("CREATE TRIGGER ignore_page BEFORE UPDATE ON pages BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(is_validation(&db.update_page(id, &PagePatch { content: Some("Не записано".into()), ..Default::default() }).unwrap_err()));
+    assert_eq!(db.get_page(id).unwrap().unwrap().content, "<p>Текст</p>");
+    db.connection().execute_batch("DROP TRIGGER ignore_page;").unwrap();
+    db.delete_page(id).unwrap();
+    assert!(!db.page_exists(id).unwrap());
+    assert!(is_validation(&db.update_page(id, &patch).unwrap_err()));
+    db.update_page(id, &PagePatch::default()).unwrap();
+    // Non-page SetClause callers retain their old result semantics.
+    db.update_world_object(9999, &WorldObjectPatch { name: Some("Не существует".into()), ..Default::default() }).unwrap();
+}
+
+#[test]
+fn recovery_is_explicit_atomic_checked_and_never_redirects_to_existing_page() {
+    let (_dir, db) = setup();
+    let old = db.create_page("Старый", PageKind::Page, None).unwrap();
+    let other = db.create_page("Другой", PageKind::Page, None).unwrap();
+    let html = "<h1>Восстановлено</h1><p><b>Ёж</b> <img src='assets/pic.png'/></p>";
+    assert!(db.recover_deleted_page(old, "Копия", html).is_err());
+    db.delete_page(old).unwrap();
+    let before = db.list_pages().unwrap();
+    db.connection().execute_batch("CREATE TRIGGER ignore_recovery BEFORE INSERT ON pages BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(db.recover_deleted_page(old, "Копия", html).is_err());
+    assert_eq!(db.list_pages().unwrap(), before);
+    db.connection().execute_batch("DROP TRIGGER ignore_recovery; CREATE TRIGGER alter_recovery AFTER INSERT ON pages BEGIN UPDATE pages SET content='different' WHERE id=NEW.id; END;").unwrap();
+    assert!(db.recover_deleted_page(old, "Копия", html).is_err());
+    assert_eq!(db.list_pages().unwrap(), before);
+    db.connection().execute_batch("DROP TRIGGER alter_recovery;").unwrap();
+    let id = db.recover_deleted_page(old, "Копия", html).unwrap();
+    assert_ne!(id, old);
+    assert_ne!(id, other);
+    assert_eq!(db.get_page(id).unwrap().unwrap().content, html);
+    assert_eq!(db.get_page(other).unwrap().unwrap(), before[0]);
+}
+
+#[test]
+fn deliberate_tree_delete_never_removes_last_text_page_and_returns_verified_replacement() {
+    let (_dir, db) = setup();
+    let folder = db.create_page("Папка", PageKind::Folder, None).unwrap();
+    let active = db.create_page("Текст", PageKind::Page, Some(folder)).unwrap();
+    let board = db.create_page("Доска", PageKind::Page, None).unwrap();
+    db.update_page(board, &PagePatch { content: Some("ww:space:1".into()), ..Default::default() }).unwrap();
+    let before = db.list_pages().unwrap();
+    assert!(db.delete_page_preserving_editor(active, active).is_err());
+    assert!(db.delete_page_preserving_editor(folder, active).is_err());
+    assert_eq!(db.list_pages().unwrap(), before);
+    let next = db.create_page("Следующий", PageKind::Page, None).unwrap();
+    let replacement = db.delete_page_preserving_editor(folder, active).unwrap().unwrap();
+    assert_eq!(replacement.id, next);
+    assert!(!db.page_exists(active).unwrap());
+    assert!(!db.page_exists(folder).unwrap());
+    assert!(db.page_exists(board).unwrap());
+    assert!(db.delete_page_preserving_editor(board, active).is_err());
+    assert!(db.page_exists(board).unwrap());
+    assert!(db.delete_page_preserving_editor(board, next).unwrap().is_none());
+}
+
+#[test]
+fn lazy_map_file_and_workspace_are_atomic_and_retired_maps_not_revived() {
+    use serde_json::json;
+    use writer_world_core::{map_model::SETTING_KEY, models::PageKind, storage::ProjectDatabase};
+    let d=tempfile::tempdir().unwrap();
+    let db=ProjectDatabase::open(d.path().join("lazy.nw")).unwrap();
+    db.create_page("Text",PageKind::Page,None).unwrap();
+    let value=json!({"markers":[{"id":"a","extension":"keep"}],"connections":[],"drawings":[],"extension":{"unknown":true}});
+    for (name, trigger) in [
+        ("aborted",format!("CREATE TRIGGER aborted BEFORE INSERT ON project_meta WHEN NEW.key='{SETTING_KEY}' BEGIN SELECT RAISE(ABORT,'no'); END;")),
+        ("ignored",format!("CREATE TRIGGER ignored BEFORE INSERT ON project_meta WHEN NEW.key='{SETTING_KEY}' BEGIN SELECT RAISE(IGNORE); END;")),
+        ("rewritten",format!("CREATE TRIGGER rewritten AFTER INSERT ON project_meta WHEN NEW.key='{SETTING_KEY}' BEGIN UPDATE project_meta SET value='{{}}' WHERE key=NEW.key; END;")),
+        ("flag", "CREATE TRIGGER flag BEFORE INSERT ON project_meta WHEN NEW.key='ww_first_map' BEGIN SELECT RAISE(IGNORE); END;".into()),
+        ("page", "CREATE TRIGGER page BEFORE UPDATE OF content ON pages WHEN NEW.content LIKE 'ww:map:%' BEGIN SELECT RAISE(IGNORE); END;".into()),
+    ] {
+        db.connection().execute_batch(&trigger).unwrap();
+        assert!(db.create_map_file_verified(None,Some(value.clone())).is_err());
+        assert_eq!(db.list_pages().unwrap().len(),1);
+        assert!(db.get_project_setting("ww_first_map").unwrap().is_none());
+        assert!(db.get_project_setting(SETTING_KEY).unwrap().is_none());
+        db.connection().execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+    }
+    let (id,suffix)=db.create_map_file_verified(None,Some(value.clone())).unwrap();
+    assert_eq!(suffix,"");
+    assert_eq!(db.get_page(id).unwrap().unwrap().content,"ww:map:");
+    assert_eq!(db.get_project_setting(SETTING_KEY).unwrap(),Some(value.clone()));
+    assert!(db.create_map_file_verified(None,Some(value.clone())).is_err());
+    db.delete_page(id).unwrap();
+    let second_value=json!({"markers":[],"connections":[],"drawings":[]});
+    let (new_id,suffix)=db.create_map_file_verified(None,Some(second_value.clone())).unwrap();
+    assert_ne!(id,new_id);
+    assert_eq!(suffix,format!(":{new_id}"));
+    assert_eq!(db.get_project_setting(SETTING_KEY).unwrap(),Some(value));
+    assert_eq!(db.get_project_setting(&format!("{SETTING_KEY}{suffix}")).unwrap(),Some(second_value));
+    let reopen=ProjectDatabase::open(db.path()).unwrap();
+    assert_eq!(reopen.get_page(new_id).unwrap().unwrap().content,format!("ww:map:{suffix}"));
+}
+
+#[test]
+fn legacy_map_update_requires_live_unbound_atlas_and_explicit_file_preserves_legacy() {
+    use serde_json::json;
+    use writer_world_core::{map_model::SETTING_KEY, models::PageKind, storage::ProjectDatabase};
+    let d=tempfile::tempdir().unwrap();
+    let db=ProjectDatabase::open(d.path().join("legacy.nw")).unwrap();
+    db.create_page("Text",PageKind::Page,None).unwrap();
+    let old=json!({"markers":[],"connections":[],"drawings":[],"extension":42});
+    let new=json!({"markers":[],"connections":[],"drawings":[],"extension":43});
+    assert!(db.write_legacy_map_workspace_verified(new.clone(),|v,_|Ok(v)).is_err());
+    db.set_project_setting(SETTING_KEY,&old).unwrap();
+    assert!(db.create_map_file_verified(None,Some(new.clone())).is_err());
+    db.write_legacy_map_workspace_verified(new.clone(),|v,p|{assert_eq!(p,Some(&old));Ok(v)}).unwrap();
+    let (f,suffix)=db.create_map_file_verified(None,None).unwrap();
+    assert_eq!(suffix,"");
+    assert_eq!(db.get_project_setting(SETTING_KEY).unwrap(),Some(new.clone()));
+    assert!(db.write_legacy_map_workspace_verified(old.clone(),|v,_|Ok(v)).is_err());
+    assert_eq!(db.get_project_setting(SETTING_KEY).unwrap(),Some(new));
+    assert_eq!(db.get_page(f).unwrap().unwrap().content,"ww:map:");
 }

@@ -4891,10 +4891,12 @@ version = "0.1.0"
 dependencies = [
  "embed-resource",
  "iced",
+ "iced_tiny_skia",
  "image",
  "rfd",
  "serde_json",
  "tempfile",
+ "tiny-skia",
  "url",
  "writer-world-core",
 ]
